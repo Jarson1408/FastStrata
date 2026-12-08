@@ -143,7 +143,8 @@ class BatchEngine(MockEngine):
 class Batched(unittest.TestCase):
     def test_every_concurrent_request_is_counted(self):
         tok = ByteTokenizer()
-        svc = Service(BatchEngine(tok, "</think>\n\n" + "y" * 40, max_context=4096, delay_s=0.02), tok,
+        # about 2.5 s an answer (51 tokens at 50 ms), so the three run together for a while on a slow CI runner too
+        svc = Service(BatchEngine(tok, "</think>\n\n" + "y" * 40, max_context=4096, delay_s=0.05), tok,
                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -159,10 +160,16 @@ class Batched(unittest.TestCase):
 
             threads = [threading.Thread(target=ask) for _ in range(3)]
             [t.start() for t in threads]
-            time.sleep(0.4)                              # the three are generating
             req = urllib.request.Request(base + "/metrics", headers={"Accept": "text/plain"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                during = {k[0]: v for k, v in parse(r.read().decode()).items()}
+            # until the three are generating: a fixed 0.4 s read 0 running on Windows CI (v0.7.0), when the requests
+            # had not all begun
+            end = time.time() + 10
+            while True:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    during = {k[0]: v for k, v in parse(r.read().decode()).items()}
+                if during["vllm:num_requests_running"] == 3 or time.time() > end:
+                    break
+                time.sleep(0.02)
             [t.join() for t in threads]
             with urllib.request.urlopen(req, timeout=30) as r:
                 after = {k[0]: v for k, v in parse(r.read().decode()).items()}
