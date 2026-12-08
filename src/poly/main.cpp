@@ -861,6 +861,8 @@ void usage() {
                  "  --suffix-corpus FILE   with --suffix-drafts: token ids to guess from as well, a sequence a line,\n"
                  "                         ids separated by commas; may be given more than once\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
+                 "  --load-only            load the model, print its shape, where every tensor went and the memory\n"
+                 "                         the load took, and exit (needs no --tokens or --serve)\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
@@ -869,13 +871,17 @@ void usage() {
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
-                 "  --kv-q8                Qwen3.5 / 3.6: the attention caches in Q8_0 (an fp16 scale a 32 values)\n"
+                 "  --kv-q8                Qwen3.5 / 3.6, Qwen4: the attention caches in Q8_0 (an fp16 scale a 32 values)\n"
                  "                         instead of fp16, 53% of the VRAM a token (default: fp16)\n"
-                 "  --kv-q4                Qwen3.5 / 3.6: the attention caches' values in Q4_0 and their keys in Q8_0,\n"
+                 "  --kv-q4                Qwen3.5 / 3.6, Qwen4: the attention caches' values in Q4_0 and their keys in Q8_0,\n"
                  "                         41% of fp16's VRAM a token, for a context the card cannot hold with\n"
                  "                         --kv-q8; lossy (default: fp16)\n"
                  "  --kv-q4-keys q8|q4     --kv-q4 with its keys in Q8_0 (as --kv-q4 alone) or in Q4_0 as well,\n"
                  "                         28% of fp16's VRAM a token\n"
+                 "  --kv-stream N          Qwen4: keep the newest N positions of the attention caches in VRAM (N >= 4096,\n"
+                 "                         a multiple of 4) and the whole cache in pinned RAM; the older blocks the\n"
+                 "                         sparse attention selects are read from there, so the VRAM a long context\n"
+                 "                         would take goes to the expert cache (default: the whole cache in VRAM)\n"
                  "  --attn-split           Qwen3.5 / 3.6: the attention of a few tokens (an answer's) as one pass over\n"
                  "                         the caches on the tensor cores, NVIDIA from Turing on; faster at long\n"
                  "                         contexts, and the answers can move a little (default: off)\n"
@@ -1057,6 +1063,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-q8") o.kv_q8 = true;
         else if (a == "--kv-q4") kv_q4 = kv_q4 ? kv_q4 : "q8";
         else if (a == "--kv-q4-keys") kv_q4 = val();
+        else if (a == "--kv-stream") o.kv_stream = std::atoi(val());
         else if (a == "--attn-split") o.attn_split = true;
         else if (a == "--graph-experts") o.graph_experts = true;
         else if (a == "--window") o.window = std::atoi(val());
@@ -1090,6 +1097,7 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-disk-mib") cache.disk_mib = std::atoll(val());
         else if (a == "--conversation-disk-min-free-mib") cache.disk_min_free_mib = std::atoll(val());
         else if (a == "--dump-layers") o.dump = true;
+        else if (a == "--load-only") o.load_only = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
@@ -1123,7 +1131,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
+    if (o.model.empty() || (!want_serve && ids.empty() && !o.load_only) || max_new < 1) {
         usage();
         return 2;
     }
@@ -1167,6 +1175,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
+        if (o.load_only) {   // what was loaded and where it went; nothing is run and no profile is written
+            std::fputs(engine.load_report().c_str(), stdout);
+            return 0;
+        }
         if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "

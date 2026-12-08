@@ -1829,9 +1829,11 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                 INCLUDE_DIRECTORIES "${_strata_gg}/src")
   endif()
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
+                            src/poly/qwen4.cpp src/poly/ple_table.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/cpu_experts.cpp
                             src/poly/cpu_kernels_avx2.cpp src/poly/kernels.cu
-                            src/poly/kernels_dsv4.cu src/core/conversation_memory.cpp
+                            src/poly/kernels_dsv4.cu src/poly/kernels_hc.cu src/poly/kernels_ple.cu src/poly/kernels_qsa.cu
+                            src/core/conversation_memory.cpp
                             src/poly/conversation_disk.cpp src/core/conversation_file.cpp)
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
@@ -1867,20 +1869,66 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
   # a read with the draft block repeats bit for bit; needs the model file, so it is run by hand:
   # poly_draft_race_test MODEL.gguf [RUNS] [LAYER_SPLIT]
   add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/glm5next.cpp
-                                      src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                      src/poly/qwen35.cpp src/poly/qwen4.cpp src/poly/ple_table.cpp src/poly/gemma4.cpp
+                                      src/poly/deepseek4.cpp
                                       src/poly/cpu_experts.cpp src/poly/cpu_kernels_avx2.cpp src/poly/kernels.cu
-                                      src/poly/kernels_dsv4.cu
+                                      src/poly/kernels_dsv4.cu src/poly/kernels_hc.cu src/poly/kernels_ple.cu src/poly/kernels_qsa.cu
                                       src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
   target_link_libraries(poly_draft_race_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
                                                     ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                     ${_strata_poly_driver} Threads::Threads)
+  # Qwen4's state through save/load and a window's rollback, bit for bit; needs the model file and a card, so it is
+  # run by hand: poly_qwen4_state_test MODEL.gguf TEXT.ids [P] [PROFILE]
+  add_executable(poly_qwen4_state_test src/poly/qwen4_state_test.cpp src/poly/engine.cpp src/poly/glm5next.cpp
+                                       src/poly/qwen35.cpp src/poly/qwen4.cpp src/poly/ple_table.cpp src/poly/gemma4.cpp
+                                       src/poly/deepseek4.cpp
+                                       src/poly/cpu_experts.cpp src/poly/cpu_kernels_avx2.cpp src/poly/kernels.cu
+                                       src/poly/kernels_dsv4.cu src/poly/kernels_hc.cu src/poly/kernels_ple.cu
+                                       src/poly/kernels_qsa.cu src/core/conversation_memory.cpp)
+  target_include_directories(poly_qwen4_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${_strata_gpu_include_directories})
+  target_link_libraries(poly_qwen4_state_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
+                                                     ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                                     ${_strata_poly_driver} Threads::Threads)
   # a prompt batch's routing on the card against the hosts' routing; needs a card, so it is run by hand
   add_executable(poly_route_test src/poly/route_test.cu src/poly/kernels.cu)
   target_include_directories(poly_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                     ${_strata_gpu_include_directories})
   target_link_libraries(poly_route_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  # the hyper-connection kernels (Qwen4) against a host loop; needs a card, so it is run by hand
+  add_executable(poly_hc_test src/poly/hc_test.cu src/poly/kernels_hc.cu)
+  target_include_directories(poly_hc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                 ${_strata_gpu_include_directories})
+  target_link_libraries(poly_hc_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  set_target_properties(poly_hc_test PROPERTIES CUDA_STANDARD 17)
+  add_test(NAME poly_hc_test COMMAND poly_hc_test)
+  # Qwen4's PLE host side: the hash and the table reader; needs no card
+  add_executable(poly_ple_table_test src/poly/ple_table.cpp src/poly/ple_table_test.cpp src/platform/direct_file.cpp)
+  target_include_directories(poly_ple_table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                        ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_compile_features(poly_ple_table_test PRIVATE cxx_std_17)
+  target_link_libraries(poly_ple_table_test PRIVATE Threads::Threads)
+  # Qwen4's per-layer embedding block against a host loop; needs a card, so it is run by hand
+  add_executable(poly_ple_block_test src/poly/ple_block_test.cu src/poly/kernels_ple.cu)
+  target_include_directories(poly_ple_block_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                        ${_strata_gpu_include_directories})
+  target_link_libraries(poly_ple_block_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  set_target_properties(poly_ple_block_test PROPERTIES CUDA_STANDARD 17)
+  # Qwen4's QSA indexer and sparse attention against a host loop; needs a card, so it is run by hand
+  add_executable(poly_qsa_test src/poly/qsa_test.cu src/poly/kernels_qsa.cu src/poly/kernels.cu)
+  target_include_directories(poly_qsa_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                  ${_strata_gpu_include_directories})
+  target_link_libraries(poly_qsa_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  set_target_properties(poly_qsa_test PROPERTIES CUDA_STANDARD 17)
+  # --kv-stream's attention (rows in a ring, the host's cache and staging) against a whole cache, bit for bit; needs a
+  # card, so it is run by hand
+  add_executable(poly_qsa_stream_test src/poly/qsa_stream_test.cu src/poly/kernels_qsa.cu src/poly/kernels.cu)
+  target_include_directories(poly_qsa_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${_strata_gpu_include_directories})
+  target_link_libraries(poly_qsa_stream_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  set_target_properties(poly_qsa_stream_test PROPERTIES CUDA_STANDARD 17)
   # attend() with --attn-split against the other kernels and the host; needs a card, so it is run by hand
   add_executable(poly_attend_split_test src/poly/attend_split_test.cu src/poly/kernels.cu)
   target_include_directories(poly_attend_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

@@ -1968,6 +1968,20 @@ after); the server started again (3.5 s to its `/health`), and the chat's next t
 36,753 tokens) answered in 1.64 s, the server's usage saying 36,710 of them cached: the engine read 482 MiB of the
 conversation from the disk in 182 ms and the 43 tokens after it.
 
+**The release's engine** (2026-10-27): v0.5.0's zip (`strata-poly-windows-x64-f8247c52a4fa5516.zip`) against v0.6.0's
+(`strata-poly-windows-x64-b2b4ecb4224540ea.zip`, five archs, built from the release tree df91582), in turns, on the
+same laptop. Without the flag (`run_serve.py`, the 2K prompt, 96 tokens, `--threads 8 --tail-skip 0 --expert-swaps 0
+--vram-reserve-mib 1024`): md5 120ea304dedaf33dba0f78348d1fd253 in all four runs. With the daily flags (no disk):
+
+| | v0.5.0 zip | v0.6.0 zip |
+| --- | --- | --- |
+| 1,976 tokens, 300 written: read; tok/s; ms a window | 3.5, 3.5 s; 74.4, 75.3; 28.3, 27.6 | 3.5, 3.5 s; 78.0, 76.3; 28.2, 27.6 |
+| 37,433 tokens, 250 written: read; tok/s; ms a window | 33.3, 33.5 s; 67.8, 67.2; 30.9, 30.4 | 33.4, 33.5 s; 67.4, 65.8; 30.8, 27.8 |
+
+The same as v0.5.0's, within the runs' spread (one of the four fixed-cache runs, the new zip's first, wrote at 39.9
+tok/s where the others 48.4 to 49.5, the same tokens). With `--conversation-disk`, the 40K restart of the table above:
+the next turn's first token after 5.56 s (taken up at 39,999, 3,001 tokens read), the start 2.6 s.
+
 - **`--conversation-disk` makes an engine restart cost a long conversation what a turn costs without one, and the
   disk's read**: the next turn's first token after 5.5 s where 40.0 at 40K, 7.2 s where 83.0 at 70K. The tokens
   after a restart are the tokens without one, where the cache's experts are the same.
@@ -1981,6 +1995,750 @@ conversation from the disk in 182 ms and the 43 tokens after it.
   dropped), a hard disk, other cards, Linux (the lock and the rename have their own code there), Ornith 1.5, AMD
   (host code), several conversations after a restart beyond the fake engine's test, the Gateway itself in front of
   the server.
+
+## 18. What a window costs by its width, every guess right: whether a DFlash drafter can pay here (2026-11-01, the v0.6.0 engine; no engine change)
+
+Step 16 ended with prose needing a better guesser: the draft block and the suffix index get 0.8 to 1.0 tokens right
+a window there, tool calls 3.2. z-lab's DFlash drafter for this model (`z-lab/Qwen3.6-35B-A3B-DFlash`, Apache-2.0,
+772 MB in BF16: 6 layers of 2048 that read 8 of the model's layers, a block of up to 16 guesses in one pass) gets a
+mean of 4.3 tokens a window of 8 on MT-Bench and 5.4 on HumanEval (its model card: B200, greedy, thinking on), and
+Project Maya (`mw00/project-maya`) runs a DFlash drafter for GLM-5.3 on a Strata engine, with the warning that where
+the experts come from RAM, checking the guesses can cost more than they save. This step measures the half that
+belongs to this PC: what a window of W tokens costs when all W are the model's own.
+
+**How** (`test_scripts/window_cost.py`, new). The daily install's engine (`C:\tools\FastStrata\engine-poly\
+strata-poly.exe`, the v0.6.0 zip) and its Qwen3.6 flags (`--max-context 147456 --tail-skip 6 --threads 8 --kv-q8
+--prompt-batch 512 --attn-split --graph-experts --elastic-prefill 1024 --lend-staging --stage-next --suffix-drafts
+256 --cpu-multi --prompt-cache-message 2048`), a fresh copy of the expert profile every run, `STRATA_CPU_STATS=1`.
+Three prompts: prose (`quality-prose.ids`, 1,716 tokens), code (`prompt-code-2k.ids`, 1,976) and the engine's source
+(`prompt-engine-37k.ids`, 37,433). A run with the daily flags writes the greedy answer (320 tokens): today's speed.
+Then for W = 1, 2, 3, 4, 6, 8 (8 is the most the engine takes, `DraftPolicy::kMaxT`): `--no-draft --window W`, the
+answer as `--follow` and the prompt with the answer as `--suffix-corpus`, so the suffix index fills every window with
+the answer's next tokens and is right each time (40 windows of 8, 80 of 4, 107 of 3). `--no-draft` for every width,
+because DFlash takes the draft block's place and with `--window 1` the engine does not load the block. While these
+ran, `test_scripts/vram_hold.py` held 600 MiB (the drafter in Q8_0 and its caches, an estimate); W = 8 ran once more
+without it. Two rounds, the widths in turns (the second backwards); 45 runs, no other program on the card.
+
+**A round** (the decode time over the windows; two runs each; the CPU's experts from `STRATA_CPU_STATS`):
+
+| | W = 1 | 2 | 3 | 4 | 6 | 8 | 8, nothing held |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| prose: ms a round | 16.3, 16.3 | 22.8, 23.8 | 31.1, 29.0 | 37.6, 34.7 | 53.2, 50.6 | 62.6, 62.5 | 62.9, 62.4 |
+| prose: tok/s | 61.1, 61.1 | 87.6, 83.6 | 95.8, 102.6 | 106.1, 114.8 | 111.0, 116.8 | 127.4, 127.7 | 126.9, 127.9 |
+| prose: the CPU's experts a round; their ms | 77; 5.8, 6.0 | 145; 10.2, 11.7 | 222; 16.7, 14.6 | 292; 21.8, 18.8 | 444; 33.7, 30.8 | 600; 39.2, 39.6 | 602; 39.9, 38.7 |
+| code: ms a round | 16.1, 15.7 | 24.7, 22.9 | 30.3, 32.0 | 40.5, 40.6 | 51.0, 50.2 | 62.9, 68.7 | 63.8, 62.1 |
+| code: tok/s | 62.1, 63.5 | 80.7, 87.1 | 98.5, 93.2 | 98.5, 98.2 | 115.7, 117.7 | 126.8, 116.1 | 125.0, 128.4 |
+| 37K: ms a round | 19.2, 18.0 | 28.6, 25.9 | 36.9, 33.8 | 41.4, 43.7 | 55.7, 62.7 | 69.8, 70.3 | 69.4, 73.9 |
+| 37K: tok/s | 51.9, 55.3 | 69.7, 77.0 | 80.7, 88.1 | 96.3, 91.3 | 106.0, 94.2 | 114.2, 113.5 | 115.0, 108.0 |
+| 37K: the CPU's experts a round; their ms | 116; 8.2, 7.1 | 214; 16.0, 13.0 | 320; 22.7, 19.2 | 426; 26.5, 29.3 | 603; 38.5, 46.9 | 785; 51.3, 51.1 | 790; 50.4, 55.0 |
+
+Today, the daily flags on the same answers (the draft block and the suffix index guessing as they do): prose 57.0
+tok/s, 1.63 tokens a round of 28.6 ms; code 67.6, 2.00 tokens a round of 29.5 ms; 37K 61.2, 2.13 tokens of 34.8 ms.
+One run each, and the first ones after the model file was read into the OS cache: step 19 ran the same prompts with
+the same flags twice and got prose 71.0 and 67.8 tok/s and code 73.3 and 71.6 (the CPU's experts at 29.9 GB/s where
+this prose run had 23.3). These "today" numbers are low; the window costs (two rounds in turns) agree between rounds.
+
+- **A window costs about 6.5 to 7 ms more a token, at every width**: the experts outside VRAM that a window needs
+  grow with its tokens (77 a round at W = 1, 600 at W = 8 on prose: the tokens one after another share few of them),
+  and the CPU computes them at the same speed whatever their number (39 ms a round of 8). What a wide window saves
+  is the card's part, about 10 ms a round at W = 1 and 23 ms at W = 8.
+- **The ceiling of any guesser on this laptop**: 127 tok/s after 2K and 114 after 37K, with all 8 right.
+- **600 MiB held did not change the decode**: the same 1,001 experts in VRAM at 2K, 768 and 775 after the 37K read,
+  the same speed. The held VRAM came out of the room the engine keeps for the attention cache to grow toward 144K and
+  out of what a prompt read borrows (802 MiB lent from the cache against 674). So up to 37K a drafter of that size
+  costs this card nothing in speed; at 144K with `--kv-q8` there is no room (0.17 GiB of experts were the margin),
+  and on this 6 GB laptop it would mean about 90K with `--kv-q8` (0.6 GiB at 11.7 KB a token is about 54K tokens)
+  or the lossy `--kv-q4`. Not measured at 144K.
+- Without the draft block and with windows of one token (`--no-draft --window 1`, 600 MiB held) prose is written at
+  61.1 tok/s; the window-1 engine also has 1,109 experts in VRAM against 963. That looked faster than today's 57.0,
+  but against step 19's runs of the daily flags (71.0, 67.8) it is slower: the block pays on prose too.
+
+**What DFlash would give here** (an estimate; nothing of the drafter is built). Each guess right with the chance q
+given the one before (q from z-lab's tokens a window of 8: 0.813 for MT-Bench, 0.881 for HumanEval; the 16-token
+block's numbers then come out 5.15 and 7.29 against z-lab's 5.12 and 6.80), a window of W writes (1 - q^W) / (1 - q)
+tokens; a round costs the measured ms plus the drafter's, 3 to 4.5 ms (0.39B weights in Q8_0 read once, about 1.4 ms
+at this card's 336 GB/s, and the model's output head for the guesses, about 1.4 ms; not measured). With q 0.05 lower
+as well, for a Q4 model and text unlike z-lab's:
+
+| | Today | DFlash, the best W | q - 0.05 |
+| --- | ---: | --- | --- |
+| prose (MT-Bench's q) | 57.0 tok/s | 74 to 77 tok/s at W = 4 (+30 to 35%) | 69 to 71 (+20 to 25%) |
+| code (HumanEval's q) | 67.6 | 81 to 83 at W = 6 (+20 to 23%) | 72 to 74 (+7 to 9%) |
+| 37K (HumanEval's q) | 61.2 | 71 to 73 at W = 4 to 8 (+16 to 20%) | 66 to 68 (+8 to 11%) |
+
+- On this laptop DFlash would pay most where FastStrata is weakest (prose, +20 to 35% by these numbers) and least on
+  code after a long prompt; the 16-token block is of no use here: the best window is 3 to 6, because each token more
+  costs the CPU as much as the first. A card that holds more experts pays less a token more and would gain more.
+- Not known and needed before building it: the drafter's real hit rate with this Q4 model on these texts (Polish
+  documents, the agent's tool calls, where the suffix index already gets 3.2 a window), and its real cost a round.
+  One prompt of each kind, 320 tokens, two runs a width; at 37K the spread is wider (W = 6: 55.7 against 62.7 ms).
+- **Superseded by step 19**: with the drafter's real hits on this Q4 model and today's speed measured twice, DFlash
+  comes out at 0.91 to 1.11 times today's writing in the daily use, not +8 to +35%.
+
+## 19. The DFlash drafter's real hits with this Q4 model, and what they give here (2026-11-01; no engine change)
+
+Step 18 took the hit rate from z-lab's model card (a BF16 model on English benchmarks). This step measures it with
+the daily install's model file on our prompts, and measures today's guesses on the same prompts again.
+
+**How** (`test_scripts/dflash_accept.py`, new). The drafter `z-lab/Qwen3.6-35B-A3B-DFlash` (revision f181eece,
+`model.safetensors` sha256 1fb90ef5...72b7, the one Hugging Face lists) converted to Q8_0 (421 MB) by
+`third_party/llama.cpp/convert_hf_to_gguf.py` with the tokenizer and config of `Qwen/Qwen3.6-35B-A3B` (revision
+995ad96e) as `--target-model-dir`. Our `third_party/llama.cpp` has upstream llama.cpp's DFlash (PR #22105, merged
+2026-06-28: `--spec-type draft-dflash`, the drafter's sliding-window layers, the `qwen35moe` model with its recurrent
+state rolled back after a rejected guess). A llama-server for the CPU built from a copy of it on D: (the vendored tree
+has no `tools/ui`; the copy has a stub of it, so the server serves the API only) ran
+`Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` with the drafter, `--spec-draft-n-max 15 -t 8 -lv 4`. For every answer the server
+logs the share of rounds that took the guess at each of the 15 places (`acc per pos`); the tokens a round of a
+window of W are 1 + the first W - 1 shares. The CPU's speed does not enter: only which guesses the model takes.
+
+Daily use was checked in the FastStrata Gateway's code first: for Qwen it ends every prompt with `<think>\n`
+(`app.py`; its `thinking` setting is read for Gemma 4 only), so every answer thinks first, and it samples with the
+daily install's temperature 0.6, top_p 0.95, min_p 0.05. The `test_scripts/*.ids` prompts end with an empty thinking
+block (`<think>\n\n</think>\n\n`, thinking off), and so did steps 16 and 18. Each prompt ran thinking on with the
+Gateway's sampling (seed 1, top_k 20 as the engine's default), thinking on greedy, and thinking off greedy (the 37K
+prompt, whose reading took 22 minutes on the CPU, thinking on only); 320 tokens an answer. Today's engine and flags
+(the v0.6.0 engine of the daily install, step 18's flags) ran the same forms twice, in two rounds. Nothing else ran
+on the PC (24 llama.cpp answers and 46 of ours, none disturbed).
+
+**Tokens a round, thinking on, the Gateway's sampling** (daily use). Today: the draft block and the suffix index,
+the mean of the two runs. DFlash at W: from the drafter's shares; its tok/s on our engine with step 18's ms a round
+(2K: 30.6 at W = 3, 38.4 at 4, 51.3 at 6, 64.2 at 8; 37K: 35.4, 42.5, 59.2, 70.1) and 3 ms a round for the drafter
+(an estimate; with 4.5 ms the last column is 0.03 to 0.05 lower):
+
+| Prompt | Today: tokens a round; tok/s (runs) | DFlash at W = 2, 3, 4, 6, 8, 16 | DFlash, best W: tok/s | Against today |
+| --- | --- | --- | --- | ---: |
+| writing tests (`quality-test`, 1.3K) | 2.38; 71.9 (74.0, 69.7) | 1.82, 2.42, 2.87, 3.53, 3.90, 4.18 | W 3: 72.0 | 1.00 |
+| prose (`quality-prose`, 1.7K) | 2.44; 72.0 (73.1, 70.9) | 1.74, 2.32, 2.79, 3.40, 3.79, 4.09 | W 3: 69.1 | 0.96 |
+| an edit (`quality-edit`, 3.7K) | 2.41; 71.7 (71.8, 71.6) | 1.84, 2.58, 3.23, 4.33, 5.19, 7.42 | W 6: 79.7 | 1.11 |
+| a tool call (`quality-tool`, 2.5K) | 3.08; 74.7 (72.8, 76.6) | 1.76, 2.29, 2.70, 3.20, 3.52, 4.04 | W 3: 68.2 | 0.91 |
+| a Polish note (`doc-notatka`, 2.4K) | 2.85; 70.6 (72.6, 68.6) | 1.87, 2.55, 3.02, 3.76, 4.20, 4.76 | W 3: 76.0 | 1.08 |
+| a Polish report (`doc-raport`, 9.7K) | 2.67; 71.5 (72.3, 70.8) | 1.80, 2.31, 2.63, 3.05, 3.23, 3.39 | W 3: 68.7 | 0.96 |
+| code (`prompt-code-2k`, 2.0K) | 2.56; 73.3 (74.8, 71.8) | 1.78, 2.37, 2.79, 3.33, 3.64, 3.94 | W 3: 70.6 | 0.96 |
+| the engine's source (37.4K) | 2.61; 60.8 (57.6, 64.1) | 1.79, 2.28, 2.61, 2.94, 3.07, 3.18 | W 3: 59.4 | 0.98 |
+
+Greedy, thinking on: DFlash 0.91 to 1.04 of today (16 tokens a round: 3.42 to 6.12; prose 4.76, code 4.76, the tool
+call 6.12). Thinking off, greedy: 0.70 (the Polish note: 1.55 tokens a round even at 16) to 1.24 (the edit, which
+copies the source: 10.6 at 16, best W 8: 104.2 tok/s against 84.2); prose 2.19 at 16, 0.88.
+
+- **On this laptop DFlash would not make writing faster**: 0.91 to 1.11 of today in the daily use, about the same in
+  the mean; nowhere the +8 to +35% step 18 estimated. Not to be built for the main path.
+- **Why**: today's guesses already give 2.4 to 3.1 tokens a round with thinking on (step 16 measured thinking off:
+  0.8 to 1.0 right a window on prose; thinking text is easier), and here a window costs 6.5 to 7 ms a token more, so
+  the best window is 3 tokens, where DFlash's 2.3 to 2.6 are no more than today's, and its own pass costs time on top.
+- The drafter's hits with thinking on are close to z-lab's (prose greedy 4.28 a window of 8 against MT-Bench's 4.33;
+  code 4.22 against HumanEval's 5.35); thinking off they fall (prose 2.19, Polish 1.55), and the Gateway's sampling
+  takes away a part (prose 4.76 -> 4.09 at 16).
+- Where it could pay: a card whose experts mostly sit in VRAM, where a token more in a window costs far less than
+  here and windows of 8 to 16 are cheap; not measured. And edits and copied code with thinking off (1.24).
+- Today's engine with thinking on writes 70.6 to 74.7 tok/s after 1.3K to 9.7K and 57.6 / 64.1 after 37K (the daily
+  use; steps 16 and 18 measured thinking off).
+- Not measured: the drafter on the card and its real cost a round, DFlash beside the suffix index (the better guess
+  each round), other cards, Ornith 1.5. The 37K row is one prompt; 320 tokens an answer.
+
+The tools stay on D: (`D:\fs-dflash`: the drafter, its GGUF, the converter's venv, the llama.cpp copy and its build,
+about 2.3 GB); nothing of it is in the repository or the daily install.
+
+## 20. Qwen4's attention caches in pinned RAM, only the newest positions on the card: `--kv-stream N` (2026-12-04, branch `poly/qwen4`, commit 20dcc32d; measured by the session that wrote it)
+
+**Why.** This step is about Qwen4-35B-A3B UD-Q4_K_XL, not Qwen3.6. With `--kv-q8` it takes 11,520 bytes a position
+on the card: the Q8 rows of its 10 sparse-attention layers and the indexer's pooled keys. At 147,456 that is 1.6 GB of
+the 6 GB card. While a 146,912-token prompt was read, no expert was left in VRAM and 0 MiB was free. Qwen4's sparse
+attention (QSA) does not read the whole cache for a token: it reads the 512 blocks of 4 positions its indexer selects,
+plus the newest positions. The rows it does not select need not be on the card. Maya's `--kv-streaming on` on the
+localai1 server keeps the newest 32,768 positions on the card and the whole cache in pinned RAM, and there a 1M
+context wrote and read at the speeds of 256K held whole.
+
+**The change.** `--kv-stream N` is opt-in and for Qwen4 only (`Capabilities::kv_stream`). N is 4,096 or more and a
+multiple of 4.
+
+- **Where the cache lives.** Each sparse-attention layer keeps a ring of N + 64 rows on the card: a position's row
+  sits at the position mod the ring's size, and the 64 spare rows cover a window's rollback.
+  - The whole cache sits in pinned RAM, allocated for `--max-context` at load. With Q8 that is 1,088 bytes a position
+    and layer: 0.7 GB at 65K, 1.6 GB at 147K, 2.85 GiB at 262K and 5.3 GiB at 524K for the 10 layers.
+  - The indexer's pooled keys (64 bytes a position) stay whole on the card.
+- **Writing rows.** A call's new rows go to the ring. An asynchronous copy on the engine's stream puts the same rows in
+  the cache in RAM.
+- **Reading past the window** (`qsa_attend_streamed()`, `src/poly/kernels_qsa.cu`). For a call that reaches past the
+  window:
+  - `qsa_stream_plan` lists once the blocks before the window that any of the call's tokens selected.
+  - `qsa_stream_gather` copies them from pinned RAM through UVA into a staging area on the card: 8,208 blocks, 36 MB
+    with Q8.
+  - The attention reads the window's rows from the ring and the others from staging. It reads the same bytes as from
+    a whole cache, so the results are the same in bits.
+  - A call whose blocks do not fit in staging goes in parts of 16 tokens, with the same split.
+- **Saved and loaded rows** (the conversation cache, checkpoints) go to and from the cache in RAM. When the ring lacks
+  the window, `ring_sync()` fills it again from there: after a load, after a rollback past the 64 spare rows, or after
+  another conversation.
+- **Where the VRAM goes.** The VRAM the cache no longer takes goes to the expert cache: `kv_alloc()` takes a cap of
+  rows, and `cover()` maps no more than that. Without the flag both are as before.
+
+**Checked.**
+
+- **The attention alone.** `poly_qsa_stream_test` (new, needs a card) runs 140,000 positions with random selections
+  and compares a whole cache against ring + RAM + staging.
+  - The output is the same byte for byte in Q8, fp16, Q4 values and Q4.
+  - Covered: windows of 4,096 to 32,768, calls of 1 to 3,000 tokens, calls across the window's start, and the
+    in-parts path.
+- **The whole engine.** `poly_qwen4_state_test` with every expert on the CPU (so the experts' placement cannot
+  differ), `--kv-stream 4096` against without it, at 3,002 and 12,002 positions.
+  - The logits are identical (`cmp`).
+  - Each state check gives the same result with and without the stream: a prompt read twice, `load_state`, another
+    sequence in between, the rows with the pooled keys, and windows rolled back.
+  - **Open, not caused by this step:** check D2 (a window of 4 with three guesses right, kept 3) fails at 12,002 with
+    the stream and without it alike (2 of 24 steps the same in bits, largest logit difference 3.29) and passes at
+    3,002. It is an issue of the Qwen4 path from before this change.
+- **Qwen3.6.** `prompt-code-2k` gives the same tokens as the `engine-poly` build (`test_scripts/qwen4_wp1_q36_check.sh`).
+  `prompt-short-46` differs, but the old build gives different tokens on it from one run to the next too.
+
+**Measured.** RTX 3060 Laptop 6 GB, 60 GB RAM, Qwen4-35B-A3B UD-Q4_K_XL.
+- Flags: `--kv-q8 --no-draft --elastic-prefill 0 --threads 8`, tail skip 0, prompt batch 512, 256 tokens written. With
+  the stream, `--kv-stream 32768`.
+- Tool: `test_scripts/fit_run.py`, run by `test_scripts/qwen4_kvstream_fit.sh`, `_turns.sh` and `_524k.sh`.
+- "Experts" is the routed experts in VRAM while the prompt is read.
+
+| Context (prompt tokens) | Reading: whole / stream | Writing, tok/s: whole / stream | Experts: whole / stream | RAM available, at least |
+| --- | --- | --- | --- | --- |
+| 37,600 (37,056) | 50.6, 50.6 s / 52.9, 52.9 s | 31.2, 31.3 / 31.5, 32.3 | 434 / 434 | |
+| 65,536 (64,992) | 157.3 (a), 86.6 s / 93.5, 93.4 s | 26.5, 27.9 / 27.1, 27.5 | 312 / 434 | 22.6 / 21.9 GB |
+| 147,456 (146,912) | 242.6 s / 251.2 s | 25.5 / 27.6 | 0, 0 MiB free / 405, 510 MiB free | 21.5 / 19.9 GB |
+| 262,144 (261,600) | not run (b) / 625.7 s | not run / 24.1 | not run / 376 | 18.2 GB |
+| 524,288 (523,744) | not run (b) / 1,316.3 s | not run / 21.4 | not run / 312 | 14.8 GB |
+
+(a) The first run after the Qwen3.6 engine had run. The same pair in reverse order gave 86.6 s. The cause is not
+known: a cold file cache is a guess, not measured. (b) At 147K the whole cache already left 0 MiB free.
+
+**What it gives.**
+
+- **Writing:** +1 to +3% at 37K, -1 to +4% at 65K, and +8% at 147K, where the whole cache left no expert on the
+  card. At 262K and 524K, which this card cannot hold whole, it writes 24.1 and 21.4 tok/s.
+- **Reading:** 3.5 to 8% slower at 37K to 147K. The gather from pinned RAM costs time in calls past the window.
+  - In `poly_qsa_stream_test`, one layer's attention of one token took 0.37 ms streamed against 0.03 ms from VRAM.
+  - That test uses random selections (no locality), about 3.7 ms a token over the 10 layers. The engine's own
+    selections were not profiled.
+- **RAM:** the engine's private bytes grow from 7.94 GB (147K, whole cache) to 13.36 GB (524K, stream). The pinned
+  copy is the largest part of that.
+
+So it is for long contexts: from about 147K up, and for contexts the card cannot hold otherwise. Below that it costs
+some reading time and gives little.
+
+**Not yet measured or built:**
+- agreement with llama.cpp on the long prompts with the stream (done in step 21: as close as the whole cache);
+- `--elastic-prefill` with Qwen4;
+- a cache of recently gathered blocks;
+- the cache of Qwen4's MTP block (MTP is not built yet);
+- setup choosing the flag;
+- the D2 failure above.
+
+Upstream PolyStrata's `--basinkv` (df2c3ff30) does a similar job differently: it keeps 2,048 positions on the card and
+picks the cold blocks with its own index, which approximates QSA's choice. Step 21 compares it with this step.
+
+## 21. Qwen4 on upstream PolyStrata's engine, with this step's gather in its `--kv-resident` (2026-12-04 and 05, upstream df2c3ff30 + branch `faststrata/qwen4-engine`, commit dccbcd51)
+
+**Why.** Upstream PolyStrata's engine runs Qwen4 too (df2c3ff30, 2026-12-04), with its MTP block, which ours does not
+have yet. This step compares the two engines on the laptop, and then moves step 20's gather into upstream's
+`--kv-resident`, which was exact but slow.
+
+**How it was measured.** RTX 3060 Laptop 6 GB, 60 GB RAM, Qwen4-35B-A3B UD-Q4_K_XL, 256 tokens written,
+`--prompt-batch 512 --threads 8`, greedy, the expert profile copied for each run. The engines ran in turns, two rounds.
+- Ours: build-poly with `--kv-q8 --no-draft --tail-skip 0 --elastic-prefill 0`.
+- Upstream: its own build of df2c3ff30 with `--kv q8_0`. MTP is upstream's default; `--no-draft` turns it off.
+- Tool: `test_scripts/up_run.py`, run by `test_scripts/up_step1.sh`, `up_step2.sh`, `up_rest.sh`, `up_step3.sh`,
+  `up_next.sh`, `up_reserve.sh`, `up_f.sh` and `fs_speed.sh`. Agreement with llama.cpp on the same GGUF:
+  `test_scripts/quality.py` and `test_scripts/up_long.py`.
+
+**Short prompts and 37K (the whole cache on the card).** Writing, tok/s, each round:
+
+| Engine | 46-token prose | 1,976-token code | 37,433 tokens |
+| --- | --- | --- | --- |
+| Ours, no MTP | 29.6, 30.7 | 30.4, 30.6 | 27.4, 30.1; 31.1, 31.2 |
+| Upstream, no MTP | 31.3, 33.9 | 32.9, 35.8 | 33.7, 33.9; 33.4, 33.8 |
+| Upstream, MTP | 36.8, 38.1; 39.7, 40.9 | 44.7, 45.1; 44.8, 46.9 | 36.4, 36.4; 40.6, 40.8 |
+
+- Reading is the same: 1,976 tokens in 4.8 to 5.2 s on both, 37,433 in 49.4 to 51.5 s.
+- With MTP a window carries 1.8 to 2.1 tokens and costs 42 to 57 ms; without it, 28 to 36 ms for 1.0.
+- Agreement on the five agent prompts (`test_scripts/quality.py`, 1,251 steps), upstream without MTP against ours:
+  most likely token changed at 1.20% / 1.03% of the steps past 2,051 cells and 3.60% / 4.35% within them; mean KL
+  0.0062 / 0.0056 and 0.0131 / 0.0143.
+
+**Upstream options not taken.**
+- `--vram-pool`: 38.4 to 45.0 tok/s against 36.8 to 45.1 without it.
+- `--vram-reserve-mib 256` instead of 1,024: 1.7 to 2.4 times the experts in VRAM, and writing 3 to 17% slower (35.3
+  to 43.3 against 39.7 to 46.9 tok/s at 46 and 1,976 tokens; 37.6 and 39.7 against 40.6 and 40.8 at 37K). Ours with
+  256 instead of 512: no gain (29.5 to 34.6 against 31.1 to 34.8).
+- `--defer-rank 4 --tail-skip 4` (with `--vram-pool`): 49.2 to 64.4 tok/s at 46 and 1,976 tokens, 55.8 and 57.2 at
+  37K. Lossy: the most likely token changed at 8.70% of the agent prompts' steps within 2,051 cells (against 3.60%),
+  4.11% past them (against 1.20%), 22 times where llama.cpp was 60% sure or more (against none), mean KL 0.0697 and
+  0.0391 (5 to 6 times). It also read 37K in 241 s instead of 50.
+- `--defer-rank 4` alone with `--vram-pool` gave 44.8 to 53.4 tok/s. It changes the sums by design (a CPU expert's
+  output is added a layer later); its agreement alone was not measured.
+
+**Long context.** A window of 32,768 positions on the card everywhere. Upstream's `--basinkv` takes no `--kv` and ran
+with its own defaults (a 2,048-token fp16 slab on the card, int8 in RAM).
+
+| Engine | 65K: reading | 65K: writing | 147K: reading | 147K: writing |
+| --- | --- | --- | --- | --- |
+| Ours `--kv-stream 32768`, no MTP | 93.1 to 93.3 s | 27.9 to 29.6 | 250.9 to 251.4 s | 26.8 to 29.2 |
+| Upstream `--kv-resident 32768`, no MTP | 245.7, 250.0 s | 25.6, 26.3 | 802.1, 807.4 s | 25.8, 26.1 |
+| Upstream `--kv-resident 32768`, MTP | 247.2 to 252.9 s | 29.3 to 31.0 | 801.3 to 804.6 s | 23.9 to 29.2 |
+| Upstream `--basinkv`, no MTP (lossy) | 94.8, 94.8 s | 36.4, 38.4 | 324.0, 324.2 s | 34.5, 34.7 |
+| Upstream `--basinkv`, MTP (lossy) | | | 327.6, 327.7 s | 41.1, 42.6 |
+
+- Upstream's `--kv-resident` copies the selected rows on the CPU. After the indexer's choice it copies the ids to the
+  host, waits for the card, copies about 2,051 rows a token and layer from the pinned cache into a staging buffer and
+  sends that to the card. Every token of an MTP window pays it again: 72 to 79 ms a window at 147K.
+- Ours with `--kv-stream 8192`: 24.1 tok/s at 65K and 28.7 at 147K, reading 105.7 and 304.3 s. 32,768 stays.
+
+Agreement with llama.cpp on three long prompts (2K code, 37K, 100K; 500 steps each, 1,424 past 2,051 cells; prompt
+batch 256, no MTP):
+
+| Engine | Most likely token changed | Of them, llama.cpp 60% sure or more | Mean KL |
+| --- | --- | --- | --- |
+| Upstream, whole q8 cache on the card | 2.88% | 2 | 0.01277 |
+| Upstream `--kv-resident 32768` | 2.53% | 7 | 0.01263 |
+| Upstream `--kv-resident 32768` with the gather below | 2.81% | 5 | 0.01309 |
+| Ours `--kv-stream 32768` | 3.09% | 6 | 0.01264 |
+| Upstream `--basinkv` | 8.64% (12.80% at 100K) | 30 | 0.06861 (0.121 at 100K) |
+
+So `--basinkv` is the fastest, and it loses quality. `--kv-resident` keeps it and is slow.
+
+**The change** (`faststrata/qwen4-engine`, commit dccbcd51, on df2c3ff30; `patches/qwen4_engine_gather.patch`). The
+branch of upstream's `attn_stream_qsa()` that reaches past the window now does what step 20 does:
+- `q4_qsa_gather_plan` marks the blocks that any of up to 16 tokens selected, once each, in a list.
+- `q4_qsa_gather_copy` copies the listed blocks from pinned RAM through UVA into a staging area on the card.
+- `q4_qsa_gather_assemble` lays each token's rows out in its selection order for the same `attend()` as before.
+- No copy of ids to the host, no wait for the card, no copy on the CPU. The row count of a token is computed on the
+  host with the top-k kernel's formula.
+- The staging takes about 36 MB of VRAM with q8_0 (67 MB with fp16): 19 to 42 fewer experts in VRAM in the runs
+  below.
+- Every selected row is read from RAM, also the rows still in the window on the card: the same bytes as before, in
+  the same order.
+
+**Checked.**
+- 37,433-token prompt, 128 greedy tokens, `--kv q8_0 --kv-resident 4096`, every expert on the CPU
+  (`--vram-reserve-mib 5000 --expert-swaps 0`; the VRAM line says expert_slots=0): the same tokens as upstream's
+  build, with and without MTP (`test_scripts/fs_exact2.sh`, `cmp`). With experts in VRAM the builds keep different
+  numbers of them, and the tokens differ, as between any two builds.
+- Upstream's `--kv-resident 4096` gives other tokens than its whole cache from the 28th token on, in its own build
+  as in this one. Ours (step 20) gives the same logits. Why upstream's differ was not looked into. Agreement with
+  llama.cpp is the same (the table above).
+- The conversation cache (`test_scripts/fs_conv.py`, every expert on the CPU): a 37,433-token prompt that shares its
+  first 30,000 tokens with the one before resumes from a checkpoint at 28,672 and reads 8,761 tokens in about 24.4 s
+  instead of 37,433 in 83.8 s. It writes the same 64 tokens as the prompt read fresh, with and without MTP.
+- Built and run with q8_0 only. fp16 and q4_0 share the code and were built, not run.
+
+**Measured** (`test_scripts/fs_speed.sh`, 2026-12-05, in turns, two rounds; the old upstream without MTP is from
+`up_f.sh` the same morning):
+
+| Engine | 65K: reading | 65K: writing | 147K: reading | 147K: writing |
+| --- | --- | --- | --- | --- |
+| Upstream with the gather, MTP | 132.1, 132.1 s | 33.8, 34.5 | 397.3, 397.3 s | 33.5, 34.7 |
+| Upstream with the gather, no MTP | 130.8, 130.8 s | 28.6, 28.6 | 394.7, 394.6 s | 27.8, 28.8 |
+| Upstream before, MTP | 247.3, 247.2 s | 30.4, 31.0 | 801.3, 801.3 s | 29.2, 29.1 |
+| Ours `--kv-stream 32768`, no MTP | 93.3, 93.3 s | 29.6, 29.2 | 251.0, 250.9 s | 29.2, 29.2 |
+
+**What it gives.**
+- **Reading:** 1.9 times faster at 65K and 2.0 times at 147K than upstream before. It is still 1.4 and 1.6 times
+  slower than ours; why was not looked into.
+- **Writing with MTP:** 33.8 to 34.7 tok/s, the fastest lossless figure at both lengths: +11% at 65K and +17% at 147K
+  over upstream before, +14 to +19% over ours (round by round).
+  - A window costs 59.6 to 59.9 ms at 65K (64.8 to 65.6 before) and 68.1 to 70.4 ms at 147K (71.7 to 73.4).
+  - At 147K a window also carried more tokens: 2.36 against 2.09 and 2.14. The text differs between builds, so part of
+    the +17% is the guesses' luck with this text.
+- **Writing without MTP:** 28.6 tok/s at 65K against 25.6 and 26.3 before; 27.8 and 28.8 at 147K against 25.8 and 26.1.
+
+**The size of the window on the card.** Up to the window's size the engine reads it as it reads a whole cache.
+- `test_scripts/wp18_threshold.sh`: the whole cache on the card against `--kv-resident 32768`, each at its own
+  `--max-context`. Whole: 40.4 and 39.3 tok/s after 37K, 38.6 and 40.4 after 65K (read in 90.5 s). Resident 32768:
+  34.5 and 34.2, 34.9 and 34.9 (132.0 s).
+- `test_scripts/wp18_ring.sh`: with `--max-context 147456`, the context setup gives the 6 GB card, `--kv-resident
+  65536` against 32768:
+
+| Prompt | Writing, 65536 | Writing, 32768 | Reading, 65536 | Reading, 32768 |
+| --- | --- | --- | --- | --- |
+| 1,976 tokens | 43.0, 42.7 | 41.7, 43.3 | 4.9 s | 4.9 s |
+| 37,433 tokens | 37.8, 37.9 | 32.9, 33.4 | 51.7, 51.8 s | 56.8, 57.0 s |
+| 64,992 tokens | 36.7, 37.7 | 34.4, 34.4 | 93.3, 93.3 s | 131.7, 132.1 s |
+| 146,912 tokens | 32.6, 33.2 | 33.9, 34.2 | 357.7, 357.7 s | 396.9, 397.0 s |
+
+- With 65,536 only 58 to 65 experts stay in VRAM past 65K (199 to 242 with 32,768). At 147K a window costs 71.7 to
+  73.9 ms against 64.8 to 67.7, so writing is 3 to 4% slower there, and reading 10% faster.
+
+**Setup** (`setup.py`, marked `FASTSTRATA QWEN4-ENGINE`). Setup downloads upstream's engine at df2c3ff30 from GitHub,
+checks its files' SHA-256 (`QWEN4_ENGINE_FILES_SHA256`), applies `patches/qwen4_engine_gather.patch` and builds it
+into `engine-poly-qwen4/`. `--qwen4-engine-src PATH` builds a local tree instead. The config gives `--kv q8_0
+--prompt-batch 512`, MTP on, and `--kv-resident 65536` where the context is longer than 65,536. The 6 GB card gets
+147,456, the longest context run on this engine; other cards of 5.9 GB or more get 131,072 (an estimate less 10%).
+Qwen3.6's and Ornith's configs are byte for byte as before (64 runs: 4 fake PCs, 4 presets, 4 sets of options). Run
+through the server on the laptop, with an engine setup built and the 32,768 window it had then: 36.3 tok/s in a short
+chat, 35.5 after a 36,488-token prompt (read in 55 s). The download of the archive itself was not run; it is tested on a fake archive.
+
+So FastStrata runs Qwen4 on upstream's engine with this patch. Qwen3.6 and Ornith stay on our engine, unchanged.
+
+**524,288 positions on the 6 GB laptop** (2026-12-05, by hand: setup still writes 147,456). The run config
+`--max-context 524288 --kv q8_0 --prompt-batch 512 --threads 8 --conversation-cache-mib 8192 --kv-resident 65536`,
+MTP on, greedy, 256 tokens, the prompt read fresh each run, the empty seed profile. `test_scripts/qwen4_512k_fit.sh`
+ran the worktree's build-fs on a 523,744-token prompt; `test_scripts/qwen4_524k_sweep.sh` ran the setup-built engine
+(the same source) at the other lengths:
+
+| Prompt | Writing | Reading | Experts on the card | With `--max-context 147456` (table above) |
+| --- | --- | --- | --- | --- |
+| 1,976 tokens | 38.1, 31.0 | 15.3, 5.1 s | 152 | 43.0, 42.7 (412) |
+| 37,433 tokens | 35.3, 35.0 | 51.9, 51.8 s | 0 | 37.8, 37.9 (210) |
+| 64,992 tokens | 35.8, 36.0 | 93.5, 93.2 s | 0 | 36.7, 37.7 (65) |
+| 146,912 tokens | 31.4, 31.7 | 358.1, 357.6 s | 0 | 32.6, 33.2 (58) |
+| 261,600 tokens | 27.7 | 805.6 s | 0 | |
+| 523,744 tokens | 24.2 | 2,114.3 s | 0 | |
+
+- It fits: the card used at most 4,760 of the 5,226 MiB Windows gives it (dxgi), 576 to 1,022 MiB left free. With the
+  pinned cache (5.7 GB at 524K) and the mapped model, the PC had 4.7 GB of its 60 GB of RAM left at the lowest.
+- Reading takes as long as with 147,456 up to 147K; past that it slows: 325 tok/s over 262K, 248 over 524K.
+- The longer context's cache and the indexer's keys take the VRAM the expert cache had, so writing is 3 to 8% slower
+  up to 147K and up to 28% at 2K. The two 2K runs gave different text (2.02 and 1.73 tokens a window): the experts'
+  places on the card change the sums.
+- Through the daily FastStrata Gateway (v8.2.0, family `qwen4`, thinking on, the Gateway's sampling;
+  `test_scripts/qwen4_gateway_check.py`): the swap from Qwen3.6 and a short answer in 12.9 s; a 37,017-token document
+  read in 52.0 s and answered at 35.3 tok/s; the next turn on it read 210 new tokens (37,016 reused) and wrote at
+  32.2 tok/s, first token after 2.2 s; the swap back to Qwen3.6 worked and stopping the Gateway freed the card.
+
+**Not yet measured or built:**
+- why it reads 1.4 to 1.6 times slower than step 20's gather (a profile of the prompt read);
+- reading the rows still in the window from the card instead of RAM;
+- FastStrata's `--suffix-drafts` in upstream's engine (it has none);
+- the 32,768 window at 524K, and the 65,536 window on other cards or with the desktop on the card;
+- the D2 rollback check (step 20) on upstream's engine.
+
+## 22. Parked conversations kept through an engine restart on Qwen4's engine: `--conversation-disk` (2026-12-05 to 07, branch `faststrata/qwen4-conv-disk`, commit 1466914e)
+
+**Why.** Qwen4 runs on upstream PolyStrata's engine (step 21), whose conversation cache lives and dies with the process:
+a parked conversation's bytes go to a temporary file after the request (upstream's `Spill`), and the file goes with the
+engine. The FastStrata Gateway ends the engine at every model swap, at its close and at Stop (step 17), and the next
+prompt of a long conversation is then read from its first token: 37K in 52 s, 147K in 358 s, 524K in 35 minutes with the
+daily install's 524,288 context (step 21).
+
+**The change.** Step 17's `--conversation-disk`, moved into upstream's engine as `patches/qwen4_engine_conv_disk.patch`,
+after step 21's gather patch. The files, their checksums, the key, the lock, the room, the options and their defaults
+are step 17's (`conversation_disk.cpp/.hpp` as they are, but for where a blob's bytes come from). What differs is
+upstream's cache (`engine/src/poly/conversations.hpp`, `spill.cpp/.hpp`):
+
+- A blob there is a `Spill`: heap memory while the request runs, a temporary file after it (`release()`), mapped
+  again when read. The disk's thread gets a function that gives the bytes when it writes them, and `Spill::hold()`
+  keeps the heap copy until that is done (`unhold()` from the deleter of what the thread keeps), so the temporary
+  file's writer and the disk's do not race over one copy. Without the flag nothing is held.
+- A conversation taken up at a start has blobs that are only the disk's files (`Blob` in `conversations.hpp`): one is
+  read into a `Spill` when a prompt first goes back to it, its checksum checked then, and takes no RAM before that.
+  The RAM budget's eviction (`evict_to_ram_budget`) passes over them.
+- Upstream has an `adopt(seq)` for its batch slots, so step 17's `adopt()` of the stored conversations is called
+  `take_up()` here.
+- The key (`key.txt`): the model's and the draft model's files, the engine's executable, a state's and a row's bytes,
+  `--kv`, `--kv-resident`, `--basinkv`, `--max-context`, `--prompt-batch`, `--prompt-int8`, and what changes how the
+  model computes (`--tail-skip`, `--skip-weight`, `--defer-rank`, `--route-top`, `--cache-bias`, `--attn-requant`,
+  `--loop-bf16`, `--loopcd-hidden`, `--no-gpu-experts`, `--expert-gpu`, `--layer-split`).
+- `glm_conversations_test` (the fake engine): step 17's disk tests on upstream's cache (an engine and its cache
+  restarted at random points of random prompt orders, a key that changed, files cut short or garbled, a file left half
+  written, the lock, the limit, the RAM budget) and a held `Spill` through `release()`: 71,099 checks pass.
+
+Qwen4's state is 63.1 MiB and a token's rows 17,600 bytes (the 8-bit cache and the indexer's keys), so a conversation
+takes 17.2 MiB a 1,000 tokens and up to six states: 1,050 MiB at 40K, about 2.8 GiB at the 147,456 context setup writes,
+8.9 GiB at 524K.
+
+**Measured.** `test_scripts/conv_disk.py restart`, as in step 17: a conversation of 40,000 or 70,000 tokens (the 37K
+prompt, then tool answers of source files) read fresh, 16 tokens written; the engine ended as the Gateway ends it
+(`taskkill /F /T`), once its writes were done; a new engine started; the next turn sent (the prompt before and a tool
+answer of 3,000 tokens). The daily install's Qwen4 flags (`--max-context 524288 --kv q8_0 --prompt-batch 512
+--kv-resident 65536 --threads 8 --conversation-cache-mib 8192`, MTP on), Qwen4-35B-A3B UD-Q4_K_XL, a fresh copy of the
+expert profile for the first engine, the folder on the laptop's SSD (C:). Old = the daily install's
+`engine-poly-qwen4\strata-poly.exe` (df2c3ff30 and the gather patch, setup-built on 2026-12-05), new = this branch's
+build; old, new with `--conversation-disk`, new without, at 40K and then at 70K (`test_scripts/qwen4_conv_disk.sh`);
+then one run of old and of new with the disk with the next turn sent to the first engine, no restart
+(`test_scripts/qwen4_conv_disk_same.sh`). The RTX 3060 Laptop 6 GB, nothing else on the card, 2026-12-07.
+
+| | Old | New, `--conversation-disk` | New, without | No restart: old; new with the disk |
+| --- | ---: | ---: | ---: | ---: |
+| 40K: the next turn's first token after the GEN line | 62.59 s | **14.51 s** | 63.03 s | 8.49; 10.39 s |
+| taken up at; tokens read | 0; 43,000 | 39,999; 3,001 | 0; 43,000 | 39,999; 3,001 |
+| of the new engine's prompt time: the disk's read; the restore | | 734.5 MiB in 0.64 s; 0.16 s | | |
+| 70K: the next turn's first token | 124.85 s | **13.78 s** | 123.35 s | 12.76; 13.09 s |
+| taken up at; tokens read | 0; 73,000 | 69,999; 3,001 | 0; 73,000 | 70,000; 3,000 |
+| of the new engine's prompt time: the disk's read; the restore | | 1,238.1 MiB in 0.51 s; 0.26 s | | |
+| The engine's start, to READY (40K; 70K) | 3.3; 3.8 s | 3.3; 4.9 s | 3.2; 2.5 s | |
+| The first read (fresh), 40K; 70K | 64.7; 115.6 s | 58.7; 115.0 s | 58.3; 114.2 s | 58.0, 58.3; 115.9, 112.6 s |
+
+After a restart the 70K conversation's turn cost what it costs without one and about a second: 13.78 s where 12.76 (old)
+and 13.09 (new) in an engine that had read the conversation; the disk's read and the restore are 0.77 s of it. A turn of
+3,000 tokens costs more at 70K than at 40K (12.8 s against 8.5) because past 65,536 positions the rows outside the
+card's window come from RAM (step 21). At 40K the restart cost 6.0 s more than no restart (14.51 against 8.49), one run
+each; in that run the restarted engine's RAM guard dropped the experts' pages during the read (below), and its 16 tokens
+came at 12.1 tok/s, as an engine's first answer does (13.8 in the first engines), where the warm engine's came at 30.0.
+Restoring itself costs nothing: with another conversation's prompt sent between the turns in one engine (`--park`,
+`test_scripts/qwen4_conv_disk_check.sh`), the 40K conversation was parked in RAM and its next turn taken up from there
+in 7.90 s (old) and 7.71 s (new, which parked it in 0.0 ms: its rows were held already). Taking up the folder adds 0.25
+to 0.52 s to the start (the key, with a hash of the 56 MB executable, and the folder's files).
+
+What the writing costs, on the same runs:
+
+| | 40K | 70K |
+| --- | ---: | ---: |
+| The engine's thread after the first answer: rows copied to RAM (`hold()`), then `commit()` | 671.4 MiB in 128, 108 ms; 0.5 ms | 1,174.9 MiB in 189, 229 ms; 0.4 ms |
+| On disk, the conversation | 1,050 MiB in 8 files | 1,554 MiB in 8 files |
+| Written in the background after that answer | 1,050 MiB in 1.8 s; 6.8 s in the run without a restart | 1,554 MiB in 5.0 s; 27.6 s in the run without a restart |
+| After the next turn (3,000 tokens) | 176.8 MiB in 0.45 s (50 MiB of rows and two new states; two old ones deleted) | 176.9 MiB in 0.47 s |
+| The engine's private bytes after the first answer, old -> new | 11,840 -> 12,511 MiB | 12,094 -> 13,132 MiB |
+
+The RAM is the rows of the conversation in the engine, held as if it were parked, as in step 17 (17.2 MiB a 1,000 tokens
+here). It matters on this laptop: with the 524K context's 5.7 GB of pinned cache the engine ran with 1 to 3 GB of the 60
+GB free, and upstream's RAM guard (`--conversation-cache-min-free-mib`, 2,560, with its soft floor of 3,072 MiB) dropped
+the mapped experts' pages from the engine (about 22 GB, "host RAM pressure ... released") during the first read in 14 of
+the 18 engines of these runs, old and new alike; the pages come back from the file cache as the experts are used. In the
+new engine's 40K run without a restart it did so again during the next turn, which then took 10.39 s where the old
+engine's took 8.49 without a drop. The background writes were as uneven: 1,050 MiB in 1.8 to 7.0 s, 1,554 MiB in 5.0 and
+27.6 s, a turn's 177 MiB in 0.45 s and once in 6.7 s (at QUIT the engine waited 6.6 s for it), where step 17 wrote 834
+MiB in 0.8 s on the same disk with 7 GB of engine; the thread runs at background priority for the disk.
+
+**The tokens.** Without the flag the new engine writes the old one's tokens: the 2K prompt and 96 tokens
+(`test_scripts/conv_disk.py check`, the cache fixed: `--tail-skip 0 --expert-swaps 0 --vram-reserve-mib 1024`), the same
+96 from both, one after the other (half an hour later the new engine's read of it gave other tokens from the 62nd: a
+fresh engine's read of the whole prompt is not the same from run to run here). After a restart (`conv_disk.py check
+--turn 3000`, the same flags; `test_scripts/qwen4_conv_disk.sh` and `qwen4_conv_disk_check.sh`): the 2K prompt's next
+turn (3,000 tokens more, taken up at 1,975), 96 tokens written, held against the same two turns in one engine, against
+them with another conversation's prompt between them (so the first is parked in RAM and taken up from there by
+upstream's own restore) and against a fresh engine that reads the second turn's prompt whole (`conv_disk.py fresh`):
+
+| The next turn's 96 tokens | MTP on (the daily way) | MTP off (`--no-draft`) |
+| --- | --- | --- |
+| Two turns in one engine, twice | the same both times | the same both times |
+| Parked in RAM between the turns | the same as two turns in one engine | the same |
+| After a restart, from the disk (twice with MTP on) | other from the 2nd token, the same in both rounds | **the same** |
+| A fresh engine reading the prompt whole, twice | other from the 2nd token (the 3rd against the disk's), the same both times | other from the 2nd token, the same both times |
+
+So the disk gives the engine back the conversation exactly: with one token a window, the turn after a restart is the
+turn without one, token for token. The prompt read whole is another sum (its calls of 512 start at 0, where the turn's
+start at 1,975), and here that alone moved the 2nd token. With MTP on, the tokens of upstream's engine depend on the
+path to the same prompt, not on the bytes: MTP on and off part at the 2nd token of the same turn, and each of three
+paths (two turns in one engine, a restart from the disk, the prompt read whole) gives its own answer, each the same when
+run again. Here the answer's 2nd token was a near tie ("The code you've provided spans two files" against "The provided
+C++ code implements"). The prompt itself again (taken up at 1,975, its last token read alone) wrote the tokens of the
+prompt read whole in the first round, and not in the second: the prompt read whole by a fresh engine did not give the
+same tokens in both rounds, the run from the disk did.
+
+**Through the server and the Gateway** (2026-12-07). This engine in the daily install, with its 524K config and
+`--conversation-disk C:\tools\PolyStrata-data\conversations --conversation-disk-mib 8192`:
+
+- The install's own server (`conv_disk.py server` with `FASTSTRATA_DIR` and `CONFIG`, a test folder for the disk): a
+  chat of 36,728 tokens (four source files and a question, thinking off, 16 tokens written) read in 51.1 s; the
+  server's process tree ended with `taskkill /F /T` once the engine had written its 995 MiB (5.2 s); a new server, and
+  the chat's next turn (36,766 tokens) answered in 3.4 s, 36,727 tokens taken up from the disk (679.6 MiB read in 0.44
+  s) and 39 read.
+- The daily FastStrata Gateway (v8.2.0, the user's settings, `test_scripts/qwen4_gateway_restart.py`): requests as
+  OpenCode sends them (thinking on, the Gateway's sampling, streamed, up to 600 tokens), a 37,016-token document and a
+  question, then three more turns. The engine's lines say what it took up and read:
+
+| The turn | First token | The engine's prompt: taken up; read; time |
+| --- | ---: | --- |
+| 1: the document, read from nothing | 55.5 s | 0; 37,016; 54.7 s |
+| 2: no restart | 2.5 s | 37,015 (the cache in RAM); 171; 1.6 s |
+| 3: after a short chat with Qwen3.6 (the Gateway ended Qwen4's engine and started Qwen3.6's, then the other way) | 24.1 s, the swap back in it | 37,185 from the disk (687 MiB in 0.70 s); 147; 11.2 s |
+| 4: after the Gateway was stopped (Ctrl+Break: its shutdown ends the engine) and started again (it starts Qwen4's engine itself) | 5.1 s | 37,331 from the disk (690 MiB in 0.54 s); 89; 4.1 s |
+
+The disk wrote the conversation in the background after turn 1 (1,000 MiB in 1.2 s) and 129 MiB after each turn (0.15
+to 0.16 s), done before each restart (the script waited for the log's "wrote"). Without the disk turns 3 and 4 would
+have read their prompts whole, as the old engine did after a restart above. Why turn 3's 147 tokens took 11.2 s and
+turn 4's 89 took 4.1 was not measured; turn 3's engine started right after Qwen3.6's (it loaded in 4.9 s, turn 4's in
+2.5). The test's conversation stayed in the daily folder (1,007 MiB, Qwen4's subfolder), within its limit.
+
+- **`--conversation-disk` on Qwen4's engine makes an engine restart cost a long conversation about what a turn costs
+  without one**: the next turn's first token after 14.5 s where 62.6 at 40K, 13.8 s where 124.9 at 70K, with 8.5 and
+  12.8 s without a restart. In all the restart cost the turn 1.0 s at 70K and 6.0 s at 40K, one run each, the disk's
+  read and the restore 0.8 s of either; in the 40K run upstream's RAM guard dropped the restarted engine's experts'
+  pages during its first read.
+- The conversation comes back exactly: with MTP off the tokens after a restart are those without one. With MTP on,
+  upstream's engine writes other tokens on every path to the same prompt, the restart's among them.
+- Through the daily FastStrata Gateway a 37K conversation came back from the disk after a model swap and after the
+  Gateway's own restart: its next turn's first token after 24.1 s (the swap back included) and 5.1 s, where its first
+  read took 55.5 s.
+- It writes 1.0 to 1.5 GiB of a 40K to 70K conversation in the background after its first answer, then about 177 MiB
+  a turn of 3,000 tokens, and holds the conversation's rows in RAM (0.67 GiB at 40K, 1.15 at 70K) within
+  `--conversation-cache-mib`. With the 524K context this laptop had 1 to 3 GB of RAM free, and the writes took up to
+  28 s; an engine ended before they are done leaves the last whole set.
+- Setup (`QWEN4_ENGINE_PATCHES`: the gather patch and this one, one SHA-256 over both; new files in the patch's reader)
+  builds it into Qwen4's engine and writes `--conversation-disk <the data folder>\conversations
+  --conversation-disk-mib 4096` for Qwen4 on Qwen3.6's rule (speedups on, the conversation cache on, 20 GB free on the
+  data folder's disk), where the engine it built has the option (`poly_engine_flags()`); the conversations go to the
+  model's own subfolder. Tests: `tools/test_setup_qwen4_engine.py`. In the daily install since 2026-12-07, with
+  `--conversation-disk-mib 8192` (the conversation cache's size there).
+  Not tested: setup's 147K context, an engine ended while it writes, other cards, Linux, the agent benchmark
+  (upstream's engine has no `--suffix-drafts` to compare with step 17).
+
+## 23. Unsloth's updated Qwen4 MTP layer: no faster here, not taken (2026-12-07)
+
+**Why.** On 2026-12-07 Unsloth replaced the MTP layer (`blk.40`, the block that guesses ahead) in every quant of
+unsloth/Qwen4-35B-A3B-GGUF with Qwen's official update. Their README measured it with llama.cpp on one B200 (UD-Q4_K_XL,
+greedy, 3 guesses): the second and third guesses right more often (0.49 -> 0.68, 0.16 -> 0.54), 2.51 -> 3.07 tokens a
+step, 192 -> 221 tok/s. Qwen4's engine here guesses 3 tokens with that block too (step 21: `--window`, default 8, the
+block's 3).
+
+**What was compared.** The daily install's model is the revision setup pins (85a51187, 2026-12-04). Only its first file
+changed on main, and in it only `blk.40`'s 566 MiB; `test_scripts/qwen4_mtp_graft.py copy` made a copy of the model on
+D: with main's `blk.40` fetched by a range request (the copy's sha256 is main's; the second file a hard link; the daily
+files only read). Both models could not stay in the file cache at once (two 24.7 GB first files and the 11.5 GB second
+in 60 GB of RAM: the first run of the old file and its run of the new one read the experts from the SSD), so one copy
+served both: `qwen4_mtp_graft.py switch` writes the old or the new `blk.40` into it before each run (checked by
+sha256), and the rest of the file stays cached; a warm-up run first.
+
+**How.** The daily engine (`engine-poly-qwen4\strata-poly.exe`, step 22's build) with the daily 524K config's flags
+(`--max-context 524288 --kv q8_0 --prompt-batch 512 --kv-resident 65536 --threads 8 --conversation-cache-mib 8192`),
+`test_scripts/up_run.py` (the `GEN_OPTS` environment variable adds sampling to the `GEN` line), 512 tokens written.
+Three prompts in the Gateway's format with thinking on (`test_scripts/qwen4_mtp_prompts.py`: the Gateway's own
+`format_qwen4`, the pack's tokenizer): a 45-token prose question, a 3,864-token C++ header to review, a 36,992-token
+document. Sampled as the Gateway samples Qwen4 thinking (temperature 1.0, top_p 0.95, top_k 20), seeds 1 to 3, old
+and new in turns with the order swapped each round, then greedy once (`test_scripts/qwen4_mtp.sh`). The RTX 3060
+Laptop 6 GB, 2026-12-07.
+
+| Prompt, run | Old tok/s | New tok/s | Tokens a step, old -> new | ms a step, old -> new | Guesses right, old; new |
+| --- | ---: | ---: | --- | --- | --- |
+| prose, seed 1 | 22.2 | 24.9 | 1.71 -> 2.00 | 77.1 -> 80.6 | 212 of 313; 256 of 414 |
+| prose, seed 2 | 31.9 | 32.5 | 1.74 -> 2.08 | 54.6 -> 64.0 | 218 of 319; 265 of 398 |
+| prose, seed 3 | 25.6 | 26.5 | 1.75 -> 1.90 | 68.3 -> 71.6 | 219 of 356; 242 of 362 |
+| prose, greedy | 22.3 | 21.9 | 1.79 -> 2.05 | 80.2 -> 93.9 | 225 of 303; 262 of 393 |
+| code, seed 1 | 34.8 | 35.2 | 1.89 -> 2.52 | 54.4 -> 71.6 | 241 of 317; 308 of 401 |
+| code, seed 2 | 36.5 | 36.5 | 2.09 -> 2.06 | 57.1 -> 56.4 | 266 of 358; 263 of 396 |
+| code, seed 3 | 33.2 | 34.6 | 2.03 -> 2.00 | 61.1 -> 57.7 | 259 of 351; 255 of 347 |
+| code, greedy | 34.6 | 37.1 | 2.13 -> 3.12 | 61.6 -> 83.9 | 271 of 338; 347 of 391 |
+| 37K document, seed 1 | 30.2 | 27.8 | 1.79 -> 1.91 | 59.4 -> 68.5 | 226 of 313; 243 of 386 |
+| 37K document, seed 2 | 29.3 | 29.8 | 1.81 -> 1.94 | 61.6 -> 65.3 | 228 of 324; 248 of 350 |
+| 37K document, seed 3 | 29.3 | 27.8 | 1.89 -> 2.07 | 64.7 -> 74.5 | 241 of 341; 264 of 362 |
+| 37K document, greedy (281 tokens) | 28.6 | 27.7 | 1.85 -> 2.09 | 64.9 -> 75.4 | 129 of 169; 146 of 208 |
+
+- Sampled, the daily way: 30.3 tok/s with the old layer and 30.6 with the new on average (prose 26.6 -> 28.0, code
+  34.8 -> 35.4, the 37K document 29.6 -> 28.5), where runs of one prompt and layer differ by up to 9.7 tok/s between
+  seeds.
+- The new layer offers more guesses (6 to 32% more in 10 of the 12 pairs, as many in the other two) with about the
+  same share of them right, so a step carries more tokens (1.73 -> 1.99, 2.00 -> 2.19, 1.83 -> 1.97 sampled) and also
+  takes longer. Likely because each token in a step brings the experts it routes to, most of them read from RAM on
+  this 6 GB card (not measured apart); Unsloth's B200 gained 15% from the same layer. The greedy 37K run wrote the
+  same 281 tokens with both layers: 2.09 tokens a step against 1.85, 75.4 ms a step against 64.9, 27.7 tok/s against
+  28.6.
+- The greedy answers to prose and code part at the 81st and the 24th token (with MTP on, upstream's engine writes
+  other tokens on another path to the same prompt, step 22), so their pairs compare different texts.
+- Not taken: the daily install and setup keep the 2026-12-04 revision. Not tried: fewer guesses or a higher bar for
+  offering one with the new layer, other cards (a card that holds more experts pays less for a wider step).
+
+## 24. Qwen4's engine on upstream's poly.12: its Windows fix, 26% faster writing here (2026-12-07, upstream 461eeedf3 + branch `faststrata/qwen4-poly12`, commit a1927a40)
+
+**Why.** Steps 21 and 22 built Qwen4's engine on upstream PolyStrata's df2c3ff30 (v0.2.20-poly.10). Upstream's
+v0.2.20-poly.12 (461eeedf3, 2026-12-06; 25 commits in `engine/` since) fixes a slowdown of writing on Windows
+(VecSzn/PolyStrata#422, f7768f0a1): the card's reserve is no longer forced to 1,024 MiB on Windows, the expert cache
+is not grown in the middle of an answer and is looked at no more than every 500 ms, a margin keeps it from shrinking
+and growing back and forth, and the engine's worker threads run at normal priority. It also fixes Qwen4 conversations
+that went wrong past 80K tokens over several turns (#444, d72af6801).
+
+**The port.** Both patches carried over to poly.12, one commit each on `faststrata/qwen4-poly12` (the worktree
+`.claude/worktrees/upstream-qwen4-poly12`): the gather of step 21 (e24e717ea) and the disk of step 22 (a1927a402),
+written out as `patches/qwen4_engine_gather.patch` and `patches/qwen4_engine_conv_disk.patch`. Upstream moved the
+host's copy of the attention cache into a slot per conversation (`CacheSlot`) and added a 4-bit cache, `--kv nvfp4`:
+the gather now reads the rows from the slot, and with `--kv nvfp4` the engine keeps upstream's own gather on the host
+(the daily `--kv q8_0` takes ours). The disk's patch changes the same files as on poly.10.
+
+**Checked.**
+- The same tokens: every expert on the CPU (`--vram-reserve-mib 5000 --expert-swaps 0`, so the expert cache cannot
+  differ between builds), `--no-draft`, greedy, the 37K document with `--kv-resident 16384`, so the gather reads the
+  positions outside the card's window: old and new wrote the same 128 tokens (`test_scripts/qwen4_poly12.sh check`).
+- Upstream's tests, built with both patches (`test_scripts/fs_build.bat upstream-qwen4-poly12 "..." build-test ON`):
+  `poly_qwen4_test` (all checks passed), `poly_spill_test` (19 checks) and `glm_conversations_test` (71,099 checks,
+  the disk's cases among them).
+- The disk across a restart (`test_scripts/qwen4_poly12.sh convdisk`: step 22's `conv_disk.py restart`, the daily
+  flags, one run each, old then new): a 70K conversation (past `--kv-resident`'s 65,536, so the gather runs) read in
+  114.1 s by the old engine and 99.4 s by the new; after `taskkill /F /T` and a new engine its next turn (3,000 tokens)
+  was taken up from the disk at 69,999 and its first token came after 17.50 s with the old engine and 17.46 s with the
+  new (step 22: 13.78 s, another day). The first try failed: during the old engine's read the PC had 528 MiB
+  available, the engine's RAM guard let go of 23 GB of its host buffers, and it had no room to hold the conversation
+  for the disk, so nothing was written; `conv_disk.py` waited ten minutes for a write and left the engine running.
+  It now ends the engine when the disk says it has no room or the wait runs out.
+- The tokens after a restart (`conv_disk.py check --turn 3000 -- --no-draft`: the 2K prompt, 96 greedy tokens, the
+  daily flags with `--tail-skip 0 --expert-swaps 0 --vram-reserve-mib 1024`), the old and the new engine the same
+  evening:
+
+  | MTP off | Old (poly.10) | New (poly.12) |
+  | --- | --- | --- |
+  | The next turn, two turns in one engine, twice | the same both times | the same both times |
+  | The next turn, the conversation parked in RAM between the turns (upstream's own restore) | the same as in one engine | other from the 3rd token |
+  | The next turn after a restart, from the disk | other from the 39th token | other from the 39th token (the old engine's 96 tokens) |
+  | The first turn after a restart (taken up at the prompt's last token) against a fresh read | other from the 30th token (step 22: the 23rd) | other from the 4th token |
+
+  In step 22 the old engine's next turn from the disk was the same as in one engine. This evening the old engine's
+  VRAM guard took its expert cache from 113 to 97 experts at the start of every run, and the new engine kept 113, so
+  neither engine ran as in step 22. Every answer reads as an answer to the prompt (decoded: the same task and
+  structure, other words).
+- Where the difference comes from (`conv_disk.py check` with `PARK_ONLY=1`: the next turn in one engine twice and
+  parked in RAM twice, no disk, so it runs on an engine without `--conversation-disk` too; `--no-draft`, the same
+  flags as above; `test_scripts/out/qwen4-poly12/park.log`):
+
+  | Parked in RAM against two turns in one engine | As above (113 to 133 experts on the card at load) | Every expert on the CPU (`--vram-reserve-mib 5000`) |
+  | --- | --- | --- |
+  | Old (poly.10 and both patches) | the same, twice | |
+  | Upstream's poly.12 without our patches (461eeedf3) | other from the 1st token, the same both times | the same, twice |
+  | Upstream's poly.12 with both patches (a1927a402) | other from the 3rd token, the same both times | the same, twice |
+  | The same, `--lookup 0` (no guesses from earlier repeats, which run even with `--no-draft`) | other from the 3rd token | |
+
+  With every expert on the CPU the whole check of the new engine gave the same 96 tokens on every path: the first
+  turn taken up from the disk as a fresh read, and the next turn in one engine, parked in RAM and after a restart from
+  the disk. So both restores are exact, upstream's and the disk's, and the patches change nothing there. The
+  differences above come from where the experts are: their sums on the card are not the CPU's, and poly.12's VRAM
+  guard (changed by its fix for #422) gives VRAM that came free back to the expert cache between requests, without a
+  line in the log.
+  The parked runs make one request more than the two turns in one engine and ended with 656 MiB of VRAM free, where
+  those ended with 978 and 1,044 MiB, so they most likely had more experts on the card for the next turn (the count
+  was not printed). poly.10's guard took the cache down at the start, and its two kinds of run ended with the same
+  1,044 MiB free. With MTP on, as Qwen4 runs every day, every one of these paths already wrote its own tokens on
+  poly.10 (step 22).
+
+**Measured.** As in step 23: three prompts in the Gateway's format with thinking on (a 45-token prose question, a
+3,864-token C++ header to review, a 36,992-token document), the daily 524K config's flags (`--max-context 524288
+--kv q8_0 --prompt-batch 512 --kv-resident 65536 --threads 8 --conversation-cache-mib 8192`, MTP on), 512 tokens
+written, sampled as the Gateway samples Qwen4 thinking (temperature 1.0, top_p 0.95, top_k 20), seeds 1 to 3, old and
+new in turns with the order swapped every round, then greedy once; one warm-up run first
+(`test_scripts/qwen4_poly12.sh speed`). Old = the daily install's `engine-poly-qwen4\strata-poly.exe` (step 22's
+build), new = this one. The RTX 3060 Laptop 6 GB, nothing else on the card, 2026-12-07.
+
+| Prompt, run | Old tok/s | New tok/s | Tokens a step, old -> new | ms a step, old -> new | Experts on the card at the end, old; new |
+| --- | ---: | ---: | --- | --- | --- |
+| prose, seed 1 | 26.8 | 35.2 | 1.82 -> 1.79 | 68.0 -> 50.7 | 147; 409 |
+| prose, seed 2 | 25.0 | 35.2 | 1.76 -> 1.83 | 70.1 -> 52.1 | 147; 409 |
+| prose, seed 3 | 26.4 | 35.1 | 1.86 -> 1.83 | 70.8 -> 52.2 | 140; 401 |
+| prose, greedy | 25.2 | 34.6 | 1.84 -> 1.73 | 73.3 -> 49.9 | 140; 401 |
+| code, seed 1 | 34.4 | 41.7 | 1.89 -> 2.12 | 54.8 -> 50.8 | 103; 350 |
+| code, seed 2 | 33.6 | 40.1 | 1.86 -> 1.93 | 55.4 -> 48.0 | 112; 379 |
+| code, seed 3 | 34.6 | 39.3 | 2.08 -> 1.82 | 60.0 -> 46.3 | 112; 386 |
+| code, greedy | 34.3 | 41.3 | 2.00 -> 1.97 | 58.2 -> 47.8 | 96; 373 |
+| 37K document, seed 1 (new: 400 tokens) | 29.3 | 37.1 | 1.79 -> 1.83 | 60.9 -> 49.4 | 0; 198 |
+| 37K document, seed 2 | 28.7 | 36.5 | 1.79 -> 2.00 | 62.5 -> 54.6 | 0; 192 |
+| 37K document, seed 3 (new: 445 tokens) | 28.6 | 37.9 | 1.90 -> 1.96 | 66.3 -> 51.9 | 0; 198 |
+| 37K document, greedy (old 281, new 398 tokens) | 28.3 | 39.3 | 1.85 -> 2.03 | 65.6 -> 51.6 | 0; 192 |
+
+- Sampled, the daily way: 29.7 tok/s with the old engine and 37.6 with the new on average, 26% more (prose 26.1 ->
+  35.2, code 34.2 -> 40.4, the 37K document 28.9 -> 37.1); the new one was faster in all 12 pairs.
+- A step carries as many tokens as before (1.81 -> 1.82, 1.94 -> 1.96, 1.83 -> 1.93 sampled) and takes less time
+  (69.6 -> 51.7 ms, 56.7 -> 48.4, 63.2 -> 52.0): the gain is the step's own time.
+- The card holds more experts: the new engine reserved 512 MiB where the old one reserved 1,024, and loaded 310
+  experts where the old one loaded 52. At the end of a run it held 350 to 409 after the short prompts and about 195
+  after the 37K one, the old engine 96 to 147 and none. Which part of the gain is the experts and which the rest of
+  the fix was not measured apart.
+- Reading the prompt: the 3,864-token one in 10.2 to 10.6 s where 12.1 to 13.3, the 37K document in 42.9 to 43.1 s
+  where 54.0 to 56.6.
+- RAM: the engine's working set was 27.5 to 32.2 GB where 32.6 to 42.1; while the 37K document was written the PC had
+  9.0 to 10.1 GB available with the new engine and 0.6 to 0.8 GB with the old one. Why was not looked into.
+- The greedy answers part at the 43rd (prose), 32nd (code) and 84th token (the document), as between any two builds
+  with experts on the card (step 22), so those pairs compare different texts.
+- Not measured: setup's 147K config (the README's table is poly.10's), writing after more than 65K tokens on the new
+  engine, a turn through the Gateway, the #444 case (several turns past 80K), other cards.
+
+**Setup.** `QWEN4_ENGINE_COMMIT` is 461eeedf3, `QWEN4_ENGINE_FILES_SHA256` its 2,982 files' hash and
+`QWEN4_ENGINE_PATCH_SHA256` the two new patches' hash. The files' hash pinned on 2026-12-05 (9ed6dff2...) had been taken
+over the paths with `engine/` in front, while `unpack_qwen4_engine()` hashes the paths below `engine/`: `git archive`
+of df2c3ff30 gives the pinned hash only with the prefix. So setup would have refused every downloaded archive ("not the
+pinned one") and built no Qwen4 engine; the daily install's engine was built from a worktree (`--qwen4-engine-src`),
+which downloads nothing, and the tests used a fake archive. The new hash is setup's own over `git archive` of
+461eeedf3, and `tools/test_setup_qwen4_engine.py` now unpacks that archive through `unpack_qwen4_engine()` with the
+pinned hash (skipped where the checkout has not fetched the commit). GitHub's own download was not tried.
 
 ## Where it stands
 
@@ -1999,6 +2757,8 @@ conversation from the disk in 182 ms and the 43 tokens after it.
 | A turn of 1,501 tokens after 38K, taken up at a checkpoint | | 6.4 s (v0.4.0) -> 5.0 s, 3.9 with `--stage-next` (step 15, opt-in) |
 | The agent benchmark's prompts | | 108 s (v0.4.0) -> 90 s, 79.6 with `--stage-next` (step 15); 84.4, 85.4 s with `--prompt-cache-message` as well (step 16) |
 | The next turn (3,000 tokens) of a 40K / 70K conversation after an engine restart | | 40.0 / 83.0 s -> 5.5 / 7.2 s with `--conversation-disk` (step 17; setup writes it from v0.6.0) |
+| Qwen4 (step 21's engine, the 524K config): the same after an engine restart | | 62.6 / 124.9 s -> 14.5 / 13.8 s with `--conversation-disk` (step 22) |
+| Qwen4 (the 524K config): writing after 45, 3,864 and 36,992 tokens, sampled as the Gateway samples | | 29.7 tok/s on poly.10 -> 37.6 on poly.12 (step 24) |
 
 Where the time goes now after a long prompt (2026-10-19, after step 7): Nsight Systems, 5 s of writing after the
 139,056-token prompt (`test_scripts/make_prompt.py 139000`), the daily flags. 10.9% of the experts came from VRAM.
@@ -2033,4 +2793,6 @@ Next, as of v0.5.0 (step 16), on the main path first: parked conversations kept 
 restarts were 60% of the time spent reading prompts from their start; built and measured in step 17, in setup from
 v0.6.0); a task benchmark, to tell what the options that change the answers cost where the KL cannot; then the
 smaller candidates of step 14. UD-Q3_K_M's experts on a fast CPU
-path and the 4 GB card come after the main path.
+path and the 4 GB card come after the main path. Step 18 measured what a window of 1 to 8 tokens costs (about 6.5 to
+7 ms a token more); step 19 measured z-lab's DFlash drafter's real hits with the Q4 model on our prompts: 0.91 to 1.11
+of today's writing in the daily use (thinking on, the Gateway's sampling), so it is not built for this laptop.

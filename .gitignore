@@ -51,6 +51,10 @@ build-vision-cuda12.bat
 /engine/
 /engine-cuda12/
 /engine-poly/
+/engine-poly-qwen4/
+/build-poly-qwen4/
+/qwen4-engine-src/
+/build-strata-poly-qwen4.bat
 /gateway/
 /downloads/
 /build-strata-poly.bat

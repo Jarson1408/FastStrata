@@ -88,6 +88,7 @@ HF_REVISIONS = {
     "peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP": "bbe9e566f39e4fc9652ac66b71968289a03c520a",        # 2026-09-10
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",                  # 2026-10-12
     "unsloth/DeepSeek-V4-Flash-0731-GGUF": "fbbb5b93fb787c21338159b0af3318bb3f4d9768",               # 2026-10-15
+    "unsloth/Qwen4-35B-A3B-GGUF": "85a51187d937d87d799be9a10fa30732ee31432c",                         # 2026-12-04
 }
 
 
@@ -574,6 +575,40 @@ FAMILIES = {
                           (17437861408, "67e6cdff678e67180d3cd4eef55277277563319057de287b8855c4d1fbff4165"),
                           "mmproj.gguf":
                           (899283200, "e277123529451fbcff6d880ad5bd7ada999f9d5e6339ba3639d06c5cef4763b1")}},
+    # Qwen4-35B-A3B (GGUF architecture qwen4exp): Unsloth's UD-Q4_K_XL in two shards; the second is the PLE n-gram
+    # table (160,003,584 rows of 72 bytes, IQ4_NL), 11.5 GB that the engine reads in RAM mode and keeps out of its own
+    # RAM estimate, so the OS file cache wants it too: "extra_ram_gb" (poly_ram_need()).  The first shard holds the
+    # metadata, the tokenizer and the chat template (the pack's step reads it alone), the experts (Q4_K, Q5_K, Q6_K:
+    # 21.9 GB, 10,240 of them) and the dense weights (2.57 GiB; 2.36 GiB of them in VRAM, and 0.3 of scratch).
+    # FASTSTRATA QWEN4-ENGINE: it does not run on strata-poly of this tree but on upstream PolyStrata's engine with our
+    # patch ("own_engine": QWEN4_ENGINE_DIR; get_qwen4_engine()), which has the MTP block (on) and takes its own
+    # options, none of FastStrata's: poly_speedups() gives it nothing, qwen4_engine_args() writes its config (`--kv
+    # q8_0`, `--prompt-batch 512`, `--kv-resident` above QWEN4_RESIDENT_ABOVE).  Speed and context were measured on the
+    # 6 GB laptop (FASTSTRATA_PRESETS).  VRAM no longer limits the context, RAM does: the attention cache of the
+    # positions the card does not hold is pinned in RAM, 10,880 bytes a position (1.6 GB at 147K), and the indexer's
+    # pooled keys of the whole context stay on the card.  "vram_beside_gb" is not a measurement at 32K: it is what the
+    # 6 GB RTX 3060 Laptop's run of strata-poly at 8K gave (482 to 616 of the 10,240 experts in VRAM, 0.9 to 1.2 GiB)
+    # worked back to 32K by poly_fit_gb()'s rows; "row_bytes" is Qwen3.6's.
+    "qwen4": {"title": "Qwen4-35B-A3B", "by": "Qwen; quantized by Unsloth",
+              "about": "on upstream PolyStrata's engine with FastStrata's patch: NVIDIA cards only, one card, with "
+                       "the MTP block (36.4 tok/s after a 37K prompt, 33-35 at 147K on a 6 GB laptop); a 36 GB "
+                       "download (the second file is the PLE table), ~42 GB of RAM beside a 6 GB card",
+              "hf": hf("unsloth/Qwen4-35B-A3B-GGUF"), "file": "Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf", "shards": 2,
+              "tag": "qwen4-", "name": "qwen4-35b-a3b", "engine": "poly", "vision": False, "experimental": True,
+              "windows": True, "ran_on_gb": 6, "speedups": True, "cuda_only": True, "row_bytes": 26624,
+              "own_engine": "qwen4",
+              "models": {"UD-Q4_K_XL": {"about": "4-bit experts, 5- and 6-bit where they write (Unsloth Dynamic), and "
+                                                 "the PLE table in a second file",
+                                        "hf": hf("unsloth/Qwen4-35B-A3B-GGUF") + "UD-Q4_K_XL/",
+                                        "download_gb": 36.2, "ram_gb": 40, "arena_gb": 21.9, "vram_beside_gb": 5.4,
+                                        "extra_ram_gb": 11, "measured": True,
+                                        "measured_note": "its speed and context were measured on its own engine "
+                                                         "(upstream PolyStrata's with FastStrata's patch), not with "
+                                                         "FastStrata's options"}},
+              "sha256": {"Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf":
+                         (24719106144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"),
+                         "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf":
+                         (11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")}},
     "gemma4": {"title": "Gemma 4 26B-A4B", "by": "Google; quantized by Unsloth",
                "about": "on the strata-poly engine too; a 13 GB file, ~18 GB of RAM beside an 8 GB card; a smaller and a "
                         "larger size too",
@@ -694,6 +729,49 @@ POLY_ASSET = "strata-poly-windows-x64-{src}.zip"
 # CPU below it: the encoder holds 1.6 to 2.4 GB there, which a smaller card needs for the model
 POLY_VISION_GPU_GB = 15.5
 ENGINE_POLY_DIR = "engine-poly"
+# FASTSTRATA QWEN4-ENGINE: Qwen4 runs on upstream PolyStrata's engine, not on strata-poly of this tree (measured faster
+# for it: test_scripts/out/fs-qwen4/speed.log): the commit of VecSzn/PolyStrata, our patches on it, one after the other
+# (patches/qwen4_engine_gather.patch: a GPU gather for --kv-resident, 4 files of engine/src/poly/; patches/
+# qwen4_engine_conv_disk.patch: --conversation-disk, docs/OPTIMIZATION_LOG.md step 22), built into its own folder
+# beside engine-poly/.  Pinned as the gateway is: one commit, checked by the SHA-256 of the files of its engine/ folder
+# (qwen4_files_sha256(); GitHub may recompress an archive, the files stay), never "the latest".  Qwen3.6 and Ornith
+# stay on engine-poly/.
+QWEN4_ENGINE_REPO = "https://github.com/VecSzn/PolyStrata"
+# v0.2.20-poly.12 (2026-12-06): its Windows decode fix (VecSzn/PolyStrata#422) wrote 26% faster on the 6 GB laptop than
+# df2c3ff30 (poly.10), docs/OPTIMIZATION_LOG.md step 24.  The files' SHA-256 is qwen4_files_sha256() of the paths below
+# engine/, as unpack_qwen4_engine() reads them (tools/test_setup_qwen4_engine.py checks it against `git archive`).
+QWEN4_ENGINE_COMMIT = "461eeedf3863208539302fe731624cfc2dbfd16e"
+QWEN4_ENGINE_FILES_SHA256 = "61a0bbad0fa4cce22d6470de64a88a904a243080edb192e339fe8aab9fc16ded"   # 2,982 files of engine/
+QWEN4_ENGINE_PATCHES = ("patches/qwen4_engine_gather.patch",          # git diff 461eeedf3 e24e717ea (ours)
+                        "patches/qwen4_engine_conv_disk.patch")       # git diff e24e717ea a1927a402 (ours)
+QWEN4_ENGINE_PATCH = " + ".join(QWEN4_ENGINE_PATCHES)                 # how setup names them
+QWEN4_ENGINE_PATCH_SHA256 = "0f0233e7177e1e7517d787ebbfcb8420864a2a3d5b381ce4c8329e178ec7c10e"   # of the two, LF, one after the other
+QWEN4_ENGINE_DIR = "engine-poly-qwen4"                  # the engine (strata-poly) and its BUILD.json
+QWEN4_BUILD_DIR = "build-poly-qwen4"                    # CMake's folder
+QWEN4_SOURCE_DIR = "qwen4-engine-src"                   # upstream's engine/ at the pinned commit, patched
+QWEN4_ENGINE_ARCHS = ("qwen4exp",)                      # the GGUF architectures it runs (BUILD.json "archs" is the cards')
+QWEN4_MIN_VRAM_GB = 5.9                                 # the smallest card it was run on: a 6 GB one
+QWEN4_CONTEXT_MAX = 147456                              # the longest context run on this engine (a 146,912-token prompt)
+QWEN4_RESIDENT = 65536                                  # --kv-resident: the newest positions of the cache in VRAM
+QWEN4_CONV_DISK_GAVE = (": the next turn of a 40K conversation after a restart 14.5 s where 62.6, of a 70K one 13.8 s "
+                        "where 124.9")                  # step 22's numbers, said with --conversation-disk
+# ... where the context is longer than this (qwen4_engine_items()): 65,536, the longest context where the whole cache on the
+# card was measured faster than --kv-resident 32768.  Measured with test_scripts/wp18_threshold.sh on the 6 GB laptop (RTX
+# 3060 Laptop, 60 GB RAM), upstream's engine with our patch, MTP on, --kv q8_0 --prompt-batch 512 --threads 8, greedy, 256
+# tokens, the two in turns, 2 rounds (tok/s writing; the prompt's read time):
+#   37,433-token prompt: whole 40.4 and 39.3 (49.9 and 50.1 s), --kv-resident 32768 34.5 and 34.2 (56.8 and 57.0 s)
+#   64,992-token prompt: whole 38.6 and 40.4 (90.5 and 90.6 s), --kv-resident 32768 34.9 and 34.9 (132.0 and 132.2 s)
+# Up to the ring's size the engine reads the ring as it reads a whole cache, so the ring is 65,536 too: with --max-context
+# 147456, the context setup gives the 6 GB card, --kv-resident 65536 against 32768 (test_scripts/wp18_ring.sh, the same
+# flags, in turns, 2 rounds; tok/s writing, the prompt's read time):
+#   1,976-token prompt:   43.0 and 42.7 against 41.7 and 43.3 (4.9 s both)
+#   37,433-token prompt:  37.8 and 37.9 against 32.9 and 33.4 (51.7 s against 56.8)
+#   64,992-token prompt:  36.7 and 37.7 against 34.4 and 34.4 (93.3 s against 131.7 and 132.1)
+#   146,912-token prompt: 32.6 and 33.2 against 33.9 and 34.2 (357.7 s against 397.0)
+# 58 to 65 of the experts stay in VRAM past 65K with it (199 to 242 with 32768); nothing longer than 147,456 was run.
+QWEN4_RESIDENT_ABOVE = 65536
+QWEN4_PROMPT_BATCH = 512
+# TODO: a prebuilt engine from a FastStrata release (as POLY_PREBUILT_URL's) once there is one; setup compiles it until then
 OLD_POLY_EXE = "strata-glm.exe" if WIN else "strata-glm"
 OLD_ENGINE_POLY_DIR = "engine-glm"
 POLY_CONTEXTS = [8192, 32768, 65536, 131072]
@@ -716,6 +794,14 @@ FASTSTRATA_PRESETS = {
     ("ornith", "APEX-I-COMPACT"): {"name": "Compact", "tok_s_37k": 56.2,
                                    "quality": "less exact than Quality (mean KL 0.088), not for code",
                                    "on_4gb": 32768, "on_6gb": 147456},
+    # Qwen4: offered in the menu, never the one setup picks ("pick": False: faststrata_pick()).  FASTSTRATA QWEN4-ENGINE:
+    # measured on its own engine (upstream PolyStrata's with our patch), the 6 GB laptop (RTX 3060 Laptop, 60 GB RAM),
+    # greedy, 256 tokens, MTP on, --kv q8_0 --prompt-batch 512 --threads 8: "tok_s_37k" is writing after a 37,433-token
+    # prompt with the whole cache on the card (36.4 tok/s, the prompt read in about 50 s); "on_6gb" is the context run
+    # with --kv-resident 65536, a 146,912-token prompt (read in 358 s, writing 32.6 and 33.2 tok/s).  Nothing longer
+    # than 147,456 was run on this engine, so no card is offered more (QWEN4_CONTEXT_MAX).
+    ("qwen4", "UD-Q4_K_XL"): {"name": "Q4", "tok_s_37k": 36.4, "pick": False, "on_6gb": 147456,
+                              "quality": "not measured against another file"},
 }
 GLM_ROW_BYTES = 28160           # VRAM per context token: a row in each of the 11 sparse attention layers' caches
 GLM_VRAM_BESIDE_GB = 12         # what is not expert cache on a 32 GB card at 32K (weights, caches, buffers, reserve):
@@ -727,16 +813,16 @@ POLY_CONV_CACHE_MIB = 8192       # --conversation-cache-mib when setup turns it 
 # Qwen3.6-35B-A3B UD-Q4_K_M.  poly_speedups() gives each one where this PC, its card and the preset take it;
 # --speedups off writes the config setup wrote before them.  The families with "speedups" in FAMILIES take them.
 POLY_SPEEDUPS = ("on", "off")
-# FastStrata runs Qwen3.6-35B-A3B and Ornith 1.5 on strata-poly, nothing else: the model menu lists these, and setup
-# never downloads or builds the Strata engine for them.  The PolyStrata project's other families (Qwen3.8-Flash-Next
-# and its packs on the Strata engine, qwen36-strata, Gemma 4, GLM 5.3 Flash, DeepSeek V4 Flash, Tiel Coder) still
-# install with --family, as the PolyStrata project set them up and without FastStrata's options, and setup says
-# FastStrata does not support
-# them (unsupported_note()).
-FASTSTRATA_FAMILIES = ("qwen36", "ornith")
+# FastStrata runs Qwen3.6-35B-A3B and Ornith 1.5 on strata-poly, and Qwen4-35B-A3B on upstream's engine (QWEN4_ENGINE_*): the model menu
+# lists these, and setup never downloads or builds the Strata engine for them.  The first is the menu's default, and
+# Qwen4 is never picked for a PC (FASTSTRATA_PRESETS "pick": False).  The PolyStrata project's other families
+# (Qwen3.8-Flash-Next and its packs on the Strata engine, qwen36-strata, Gemma 4, GLM 5.3 Flash, DeepSeek V4 Flash,
+# Tiel Coder) still install with --family, as the PolyStrata project set them up and without FastStrata's options, and
+# setup says FastStrata does not support them (unsupported_note()).
+FASTSTRATA_FAMILIES = ("qwen36", "ornith", "qwen4")
 # FastStrata's release: CHANGELOG.md has a section for it, release/make_faststrata_release.py tags the public tree
 # v<this>; on the screen and in the log, so a report says which one it is
-FASTSTRATA_VERSION = "0.6.0"
+FASTSTRATA_VERSION = "0.7.0"
 STRATA_URL = "https://github.com/Niko1221/Strata"
 POLY_SUFFIX_MIB = 256            # --suffix-drafts: an index of 4.2M tokens in 160 MiB of RAM (step 7)
 POLY_ELASTIC_FROM = 1024         # --elastic-prefill: a prompt of this many tokens or more is read wider (step 5)
@@ -2897,7 +2983,8 @@ def menu_families(hip: bool) -> list:
     """The families the model menu lists, in menu order.  The NVFP4 packs run on NVIDIA cards only (the AMD and Intel
     engines have no NVFP4 kernels), so on those the menu does not offer them; `--family nvfp4` still says why not.  The
     menu lists FastStrata's families alone (FASTSTRATA_FAMILIES); the others are installed with --family only."""
-    return [f for f in FASTSTRATA_FAMILIES if f in FAMILIES and not (hip and FAMILIES[f].get("ready"))]
+    return [f for f in FASTSTRATA_FAMILIES
+            if f in FAMILIES and not (hip and (FAMILIES[f].get("ready") or FAMILIES[f].get("cuda_only")))]
 
 
 def unsupported_note(family: str) -> str:
@@ -2906,7 +2993,8 @@ def unsupported_note(family: str) -> str:
         return ""
     fam = FAMILIES.get(family) or OWN_PATH_FAMILIES.get(family) or {}
     strata = fam.get("engine") != "poly"               # Qwen3.8-Flash-Next and its packs, qwen36-strata
-    return (f"{fam.get('title', family)} is not supported by FastStrata, which runs Qwen3.6-35B-A3B and Ornith 1.5: it "
+    return (f"{fam.get('title', family)} is not supported by FastStrata, which runs Qwen3.6-35B-A3B, Ornith 1.5 and "
+            "Qwen4-35B-A3B: it "
             "installs as upstream PolyStrata set it up, without FastStrata's options" +
             (f", on the Strata engine (for Qwen3.8-Flash-Next use Strata: {STRATA_URL})" if strata else ""))
 
@@ -6106,8 +6194,9 @@ def poly_default(sizes, ram, vram_gb) -> str:
 
 def poly_ram_need(d, vram_gb) -> float:
     """About the GB of RAM a size wants on that card: the experts the card does not hold, in the OS file cache,
-    and room for the rest.  An estimate from one machine (32 GB of VRAM, 120 GB of RAM)."""
-    return d["arena_gb"] - poly_held_gb(d, vram_gb) + POLY_RAM_BESIDE_GB
+    and room for the rest, and the size's "extra_ram_gb": a file the engine reads in RAM mode and leaves out of its own
+    estimate (Qwen4's PLE table).  An estimate from one machine (32 GB of VRAM, 120 GB of RAM)."""
+    return d["arena_gb"] - poly_held_gb(d, vram_gb) + POLY_RAM_BESIDE_GB + d.get("extra_ram_gb", 0)
 
 
 def poly_fits(d, ram, vram_gb, hip) -> bool:
@@ -6115,8 +6204,11 @@ def poly_fits(d, ram, vram_gb, hip) -> bool:
     return not (hip and WIN) and vram_gb >= poly_beside_gb(d) + 2 and ram >= poly_ram_need(d, vram_gb) - 4
 
 
-def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
-    """--check's line for a size of strata-poly's models.  `windows`: its family has run there (FAMILIES)."""
+def poly_verdict(d, ram, vram_gb, hip, windows=False, cuda_only=False) -> str:
+    """--check's line for a size of strata-poly's models.  `windows`: its family has run there (FAMILIES);
+    `cuda_only`: its forward pass was run on NVIDIA cards alone (Qwen4)."""
+    if hip and cuda_only:
+        return "does not run on AMD cards yet (its forward pass was run with CUDA only)"
     if hip and WIN:
         return "does not run on AMD cards on Windows yet (its HIP engine is compiled on Linux)"
     if vram_gb < poly_beside_gb(d) + 2:
@@ -6148,8 +6240,15 @@ def preset_note(size) -> str:
     """What a FastStrata preset (a size with "measured") says of its speed; "" for any other size."""
     if "measured" not in size:
         return ""
+    if size.get("measured_note"):                      # FASTSTRATA QWEN4-ENGINE: measured on its own engine
+        return "; " + size["measured_note"]
     return ("; its speed was measured with FastStrata's options" if size["measured"] else
-            "; FastStrata's options apply, its speed with them was not measured (Qwen3.6 UD-Q4_K_M's was)")
+            "; its speed was not measured (the options that apply to it are in docs/FASTSTRATA_OPTIONS.md)")
+
+
+def preset_speed(pr) -> str:
+    """A preset's speed for the menus: "66.9 tok/s", or what is known of a preset whose speed was not measured."""
+    return f"{pr['tok_s_37k']} tok/s" if pr.get("tok_s_37k") else "speed not measured"
 
 
 def poly_pick(sizes, ram, vram_gb, hip=False) -> str | None:
@@ -6179,6 +6278,10 @@ def faststrata_estimate(family, model, vram_gb) -> int:
     stands until reports from other PCs say how close the estimate is."""
     fam = FAMILIES[family]
     d = fam["models"][model]
+    if fam.get("own_engine"):                          # FASTSTRATA QWEN4-ENGINE: RAM limits it, and nothing longer ran
+        if vram_gb < QWEN4_MIN_VRAM_GB:
+            return 0
+        return int(QWEN4_CONTEXT_MAX * FASTSTRATA_ESTIMATE_SHARE) // 8192 * 8192
     longest = 0                                        # up to the model's window and the margin above it, so a card
     for ctx in range(16384, int(262144 / FASTSTRATA_ESTIMATE_SHARE) + 4096, 4096):   # that holds both keeps all 256K
         cache, _batch, fits = poly_kv_plan(fam, d, ctx, vram_gb)
@@ -6213,8 +6316,10 @@ def faststrata_fit(family, model, ram, vram_gb) -> tuple:
 
 def faststrata_pick(ram, vram_gb, families=None) -> tuple | None:
     """(family, preset) setup recommends: the first of FASTSTRATA_PRESETS that runs a 32K context or more here, else the
-    first that runs any; None when none fits."""
-    order = [k for k in FASTSTRATA_PRESETS if families is None or k[0] in families]
+    first that runs any; None when none fits.  Without `families` a preset with "pick": False is not one setup
+    recommends (Qwen4); a family asked for by name gets its own presets."""
+    order = [k for k in FASTSTRATA_PRESETS if (families is None and FASTSTRATA_PRESETS[k].get("pick", True))
+             or (families is not None and k[0] in families)]
     fits = {k: faststrata_fit(*k, ram, vram_gb)[0] for k in order}
     return next((k for k in order if fits[k] >= 32768), None) or next((k for k in order if fits[k]), None)
 
@@ -6345,7 +6450,7 @@ def faststrata_menu(a, gpu, ram, have=()) -> list:
         pr, size = FASTSTRATA_PRESETS[rec], FAMILIES[rec[0]]["models"][rec[1]]
         say(f"  The safe choice for this PC {pc}:")
         say(f"  {preset_label(*rec)} ({rec[1]}) with a {ctx // 1024}K context, download {size['download_gb']:.0f} GB")
-        say(f"     {faststrata_fit_text(*rec, ram, fit_vram)}; {pr['tok_s_37k']} tok/s; {pr['quality']}")
+        say(f"     {faststrata_fit_text(*rec, ram, fit_vram)}; {preset_speed(pr)}; {pr['quality']}")
         say("  1) Install the safe choice")
         say("  2) Choose the models myself: one or several, each with its own context")
         if ask("Which way?", ["1", "2"], "1", a.yes) == "1":
@@ -6362,7 +6467,7 @@ def faststrata_menu(a, gpu, ram, have=()) -> list:
         say(f"  {i}) {preset_label(f, m)} ({m}), " + (f"installed here ({installed[(f, m)] // 1024}K)"
                                                        if installed.get((f, m)) else
                                                        f"download {size['download_gb']:.0f} GB"))
-        say(f"     {faststrata_fit_text(f, m, ram, fit_vram)}; {pr['tok_s_37k']} tok/s; {pr['quality']}"
+        say(f"     {faststrata_fit_text(f, m, ram, fit_vram)}; {preset_speed(pr)}; {pr['quality']}"
             + ("   (safe)" if (f, m) == rec else ""))
     say("  Several: their numbers, e.g. 1,3.")
     picked = [presets[i - 1] for i in ask_numbers("Which ones?", len(presets), presets.index(rec) + 1, a.yes)]
@@ -6493,7 +6598,12 @@ def poly_kv_plan(fam, d, ctx, room) -> tuple:
     values in 4 bits) only where even that does not fit, and "q4k4" (--kv-q4-keys q4: the keys too) only where "q4"
     does not.  fits: a prompt that fills the context leaves POLY_EXPERT_FLOOR_GB of VRAM for experts (poly_fit_gb()); where
     nothing fits, the plan is "q4k4" and batches of 512, and fits is False.  (Batches of 1,024 beside a 4-bit cache
-    would need 0.7 GB, which its 2,816 bytes a token fewer give back only past 260K.)"""
+    would need 0.7 GB, which its 2,816 bytes a token fewer give back only past 260K.)
+    FASTSTRATA QWEN4-ENGINE: a family with its own engine (Qwen4) has no plan of this kind: its cache is always in 8 bits
+    (--kv q8_0) with batches of 512, and what does not fit the card is held in RAM (--kv-resident), so VRAM does not
+    limit the context: ("q8", 512, True)."""
+    if fam.get("own_engine"):
+        return "q8", 512, True
     for kv, batch in (("f16", 1024), ("q8", 1024), ("q8", 512), ("q4", 512), ("q4k4", 512)):
         if poly_fit_gb(fam, d, ctx, kv, batch) + POLY_EXPERT_FLOOR_GB <= room:
             return kv, batch, True
@@ -6541,6 +6651,9 @@ def poly_speedups(family, mode, size, gpu, hip, multi, ram, need_ram, avx2, thre
     - --conversation-disk DIR --conversation-disk-mib 4096: NVIDIA, as measured, with the conversation cache on and
       POLY_CONV_DISK_MIN_FREE_GB free on the data folder's disk (step 17: the next turn of a 40K conversation after an
       engine restart 5.5 s where 40.0, of a 70K one 7.2 s where 83.0).
+    A size with "attn_split", "graph_experts", "elastic" or "checkpoints" False (Qwen4: the engine refuses the first two
+    for it, and the others were not run with it) does not get those: --attn-split; --graph-experts; --elastic-prefill,
+    --lend-staging and --stage-next; --prompt-cache-message and --conversation-disk.
     An AMD card gets the host's ones (--threads, --suffix-drafts, --cpu-multi, the cache): the others are CUDA code that
     was neither built nor run for HIP.  Ornith 1.5 has Qwen3.6's architecture and takes the same ones (preset_note()
     and poly_add_speedups() say whether a preset's speed was measured with them).  A family without "speedups" gets
@@ -6549,6 +6662,9 @@ def poly_speedups(family, mode, size, gpu, hip, multi, ram, need_ram, avx2, thre
     items, notes = [], []
     if mode != "on" or not FAMILIES[family].get("speedups"):
         return items, notes
+    if FAMILIES[family].get("own_engine"):             # FASTSTRATA QWEN4-ENGINE: another engine, other options
+        return items, ["none of FastStrata's options for strata-poly: Qwen4 runs on upstream PolyStrata's engine, "
+                       "which takes its own (qwen4_engine_items())"]
     n = poly_smt_threads(threads, hybrid)
     if n:
         items.append((["--threads", str(n)], f"one CPU thread a core, where the engine takes all {threads[1]}; on a "
@@ -6574,7 +6690,9 @@ def poly_speedups(family, mode, size, gpu, hip, multi, ram, need_ram, avx2, thre
             items.append((["--prompt-batch", str(kv[1])],
                           f"prompt batches of {kv[1]} where the engine takes 1,024: "
                           f"{(1024 - kv[1]) * POLY_BATCH_MIB / 1024:.1f} GB more VRAM for the context"))
-        if archs[0] >= 75:
+        if size.get("attn_split") is False:
+            notes.append("--attn-split left out: the engine refuses it for this model")
+        elif archs[0] >= 75:
             items.append((["--attn-split"], "an answer's attention in one pass over the cache on the tensor cores: "
                                             "60.2 and 61.7 tok/s after a 37K prompt where 46.1 and 48.5 (step 3)"))
         else:
@@ -6589,7 +6707,8 @@ def poly_speedups(family, mode, size, gpu, hip, multi, ram, need_ram, avx2, thre
                 notes.append(f"--graph-experts left out: it runs on NVIDIA cards from Volta on, and sm_{archs[0]} is "
                              "older")
             elif size.get("graph_experts") is False:
-                notes.append("--graph-experts left out: this size's experts are IQ3_XXS, which its list kernel does not "
+                notes.append(size.get("graph_note") or
+                             "--graph-experts left out: this size's experts are IQ3_XXS, which its list kernel does not "
                              "read (the engine would run the layers as without it)")
             elif vram is not None and vram < POLY_GRAPH_MIN_VRAM_GB:
                 notes.append(f"--graph-experts left out: this card has {vram:.0f} GB of VRAM; on a simulated 4 GB card one "
@@ -6598,22 +6717,26 @@ def poly_speedups(family, mode, size, gpu, hip, multi, ram, need_ram, avx2, thre
             else:
                 items.append((["--graph-experts"], "each layer of an answer as one CUDA graph: 10% less time a window "
                                                    "after a 2K prompt, 7% after 37K (step 4)"))
-            items.append((["--elastic-prefill", str(POLY_ELASTIC_FROM)],
-                          "long prompts read in wider batches, on VRAM the expert cache lends them: 37K tokens in 36 s "
-                          "where 47 (step 5)"))
-            items.append((["--lend-staging"],
-                          "the prompt batches' staging buffer holds cached experts while an answer is written: an "
-                          "agent's 35 answers 85.0 and 83.9 tok/s where 82.1 and 82.0; on a simulated 4 GB card a "
-                          "third of the experts from VRAM where none (step 13)"))
-            if vram is not None and vram < POLY_STAGE_NEXT_MIN_VRAM_GB:
-                notes.append(f"--stage-next left out: this card has {vram:.0f} GB of VRAM, where the expert cache has "
-                             "next to nothing to lend its second staging buffer; it was measured on a 6 GB card "
-                             "(step 15)")
+            if size.get("elastic") is False:           # Qwen4: none of the three was run with it
+                notes.append("--elastic-prefill, --lend-staging and --stage-next left out: they were not run with this "
+                             "model, and what they would give was not measured")
             else:
-                items.append((["--stage-next"],
-                              "the next layer's experts copied while a layer of a prompt runs, into a second staging "
-                              "buffer the expert cache lends: an agent's 1,501-token turn after 38K read in 3.9 s "
-                              "where 5.0, its 35 prompts in 79.6 s where 90 (step 15)"))
+                items.append((["--elastic-prefill", str(POLY_ELASTIC_FROM)],
+                              "long prompts read in wider batches, on VRAM the expert cache lends them: 37K tokens in "
+                              "36 s where 47 (step 5)"))
+                items.append((["--lend-staging"],
+                              "the prompt batches' staging buffer holds cached experts while an answer is written: an "
+                              "agent's 35 answers 85.0 and 83.9 tok/s where 82.1 and 82.0; on a simulated 4 GB card a "
+                              "third of the experts from VRAM where none (step 13)"))
+                if vram is not None and vram < POLY_STAGE_NEXT_MIN_VRAM_GB:
+                    notes.append(f"--stage-next left out: this card has {vram:.0f} GB of VRAM, where the expert cache "
+                                 "has next to nothing to lend its second staging buffer; it was measured on a 6 GB "
+                                 "card (step 15)")
+                else:
+                    items.append((["--stage-next"],
+                                  "the next layer's experts copied while a layer of a prompt runs, into a second "
+                                  "staging buffer the expert cache lends: an agent's 1,501-token turn after 38K read in "
+                                  "3.9 s where 5.0, its 35 prompts in 79.6 s where 90 (step 15)"))
     if ram >= need_ram:
         items.append((["--suffix-drafts", str(POLY_SUFFIX_MIB)],
                       "guesses from every conversation since the engine started, in 160 MiB of RAM: an agent's task "
@@ -6634,14 +6757,18 @@ def poly_speedups(family, mode, size, gpu, hip, multi, ram, need_ram, avx2, thre
         items.append((["--conversation-cache-slots", str(POLY_CONV_CACHE_BIG_SLOTS)],
                       f"up to {POLY_CONV_CACHE_BIG_SLOTS} conversations parked in the {conv // 1024} GiB cache, where "
                       "the engine keeps 4 (step 2; not measured for speed)"))
-    if hip:
+    if size.get("checkpoints") is False:               # Qwen4: not run with it
+        notes.append("--prompt-cache-message and --conversation-disk left out: they were not run with this model")
+    elif hip:
         notes.append("--prompt-cache-message, --lend-staging and --stage-next left out: measured on NVIDIA cards only")
     else:                                              # the gateway's LODESTAR frame ends every prompt (step 11)
         items.append((["--prompt-cache-message", str(POLY_MESSAGE_CHECKPOINT)],
                       "a checkpoint where the prompt's last message begins, so the gateway's LODESTAR frame there is "
                       "not read again with the turn: a LODESTAR turn's prompt 19.3 -> 7.7 s, without LODESTAR the "
                       "same 5.0 s (step 11)"))
-    if hip:
+    if size.get("checkpoints") is False:
+        pass                                           # said above
+    elif hip:
         notes.append("--conversation-disk left out: measured on NVIDIA cards only")
     elif conv and disk:
         folder, free = disk
@@ -6681,6 +6808,62 @@ def poly_add_speedups(args: list, items, notes, exe, model, measured) -> list:
         warn(f"left out, the engine in {Path(exe).parent.name}/ does not have them (it was not built from this "
              f"source; {'START-HERE.bat' if WIN else './setup.sh'} --setup --build compiles it): {' '.join(lacking)}")
     return [x for a, _why in added for x in a if x.startswith("--")]
+
+
+def qwen4_engine_items(ctx, mode, threads, hybrid, conv, disk=None) -> list:
+    """FASTSTRATA QWEN4-ENGINE: [(engine args, what it does and gave)] of upstream's engine for Qwen4 at context `ctx`.
+    Only options that engine takes (checked against its --help; none of FastStrata's: --kv-q8, --kv-q4, --attn-split,
+    --graph-experts, --elastic-prefill, --suffix-drafts, --cpu-multi, --kv-stream; it has MTP on by default and
+    --no-draft turns it off, so none is given), and --conversation-disk, which our second patch adds to it.  `disk`:
+    (the folder for --conversation-disk, the GB free on its disk, whether the engine built has the option).  Measured
+    on the 6 GB laptop (FASTSTRATA_PRESETS), MTP on, 256 tokens:
+    - --kv q8_0: the attention caches in 8 bits, always.
+    - --prompt-batch 512: prompt batches of 512 (the measured setting).
+    - --kv-resident 65536: where the context is longer than QWEN4_RESIDENT_ABOVE (65,536), only the newest 64K positions
+      in VRAM and the rest pinned in RAM (10,880 bytes a position).  With --max-context 147456: writing 37.8-37.9 tok/s
+      after 37K, 36.7-37.7 after 65K (read in 93 s) and 32.6-33.2 after 147K (358 s); --kv-resident 32768 gave 32.9-33.4,
+      34.4 and 33.9-34.2 (131.7-132.1 s and 397 s).  With the whole 8-bit cache on the card (what contexts up to 65,536
+      get) the 65K prompt was read in 90.5 s and written at 38.6 and 40.4 tok/s, the 37K one in 50 s at 39.3 and 40.4
+      (QWEN4_RESIDENT_ABOVE has the tables).
+    - --threads N: one CPU thread a core (poly_smt_threads(), a hybrid CPU's count is given before), with speedups on.
+    - --conversation-cache-slots 8: beside a 12 GiB conversation cache, with speedups on.
+    - --conversation-disk DIR --conversation-disk-mib 4096: with speedups on and the conversation cache on, where the
+      engine has it and the folder's disk has POLY_CONV_DISK_MIN_FREE_GB free (as Qwen3.6's, step 17); step 22."""
+    items = [(["--kv", "q8_0"], "the attention caches in 8 bits"),
+             (["--prompt-batch", str(QWEN4_PROMPT_BATCH)], f"prompt batches of {QWEN4_PROMPT_BATCH}, as measured")]
+    if ctx > QWEN4_RESIDENT_ABOVE:
+        items.append((["--kv-resident", str(QWEN4_RESIDENT)],
+                      f"the newest {QWEN4_RESIDENT // 1024}K positions of the cache in VRAM, the rest pinned in RAM"))
+    if mode == "on":
+        n = poly_smt_threads(threads, hybrid)
+        if n:
+            items.append((["--threads", str(n)], f"one CPU thread a core, where the engine takes 70% of the CPUs"))
+        if conv >= POLY_CONV_CACHE_BIG_MIB:
+            items.append((["--conversation-cache-slots", str(POLY_CONV_CACHE_BIG_SLOTS)],
+                          f"up to {POLY_CONV_CACHE_BIG_SLOTS} conversations parked in the {conv // 1024} GiB cache"))
+        if conv and disk and disk[2] and disk[1] is not None and disk[1] >= POLY_CONV_DISK_MIN_FREE_GB:
+            items.append((["--conversation-disk", str(disk[0]), "--conversation-disk-mib", str(POLY_CONV_DISK_MIB)],
+                          f"the parked conversations kept on disk too, up to {POLY_CONV_DISK_MIB // 1024} GiB, so that "
+                          f"an engine restart does not read them again{QWEN4_CONV_DISK_GAVE} (step 22)"))
+    return items
+
+
+def qwen4_engine_args(args: list, ctx, mode, threads, hybrid, conv, which, disk=None) -> list:
+    """The engine args qwen4_engine_items() gives, less any option `args` has already (a hybrid CPU's --threads), and
+    what setup says of them, with why --conversation-disk was left out where speedups and the cache are on."""
+    added = [(a, why) for a, why in qwen4_engine_items(ctx, mode, threads, hybrid, conv, disk) if a[0] not in args]
+    ok(f"{which}'s engine options: {len(added)} (upstream PolyStrata's, with its MTP block on)")
+    for a, why in added:
+        detail(f"    {' '.join(a)}: {why}")
+    if mode == "on" and conv and disk and not any(a[0] == "--conversation-disk" for a, _why in added):
+        if not disk[2]:
+            detail("    --conversation-disk left out: the engine built has not got it (a tree without "
+                   f"{QWEN4_ENGINE_PATCHES[-1]})")
+        elif disk[1] is None or disk[1] < POLY_CONV_DISK_MIN_FREE_GB:
+            detail(f"    --conversation-disk left out: the data folder's disk has {disk[1] or 0:.0f} GB free, and it "
+                   f"wants {POLY_CONV_DISK_MIN_FREE_GB} ({POLY_CONV_DISK_MIB // 1024} GiB of files and the 10 GiB the "
+                   "engine keeps free beside them)")
+    return [x for a, _why in added for x in a]
 
 
 def poly_asset() -> str:
@@ -6944,6 +7127,259 @@ def poly_kv_whole(cfg: dict, cfg_path: Path | None = None) -> None:
         write_config(cfg_path, cfg)
 
 
+# ------------------------------------------------------------------------------------------------ FASTSTRATA QWEN4-ENGINE
+# Qwen4 runs on upstream PolyStrata's engine with our patch (QWEN4_ENGINE_COMMIT; the constants' comment), built into
+# engine-poly-qwen4/ beside engine-poly/, which stays Qwen3.6's and Ornith's.  Setup downloads upstream's archive of
+# the pinned commit (the one download of this step), checks its engine/ files, applies the patch and builds
+# strata-poly with the tools build_engine_poly() uses; --qwen4-engine-src PATH builds a tree you have instead.
+def qwen4_files_sha256(files) -> str:
+    """The files of upstream's engine/ folder as one SHA-256: every (path, SHA-256 of its bytes) sorted by path, line
+    endings as LF (an archive's files come out of Git with whatever endings its attributes ask for).  `files`: (path
+    below engine/, with /, bytes) pairs."""
+    crlf, lf = b"\r\n", b"\n"
+    lines = sorted(f"{rel}\t{hashlib.sha256(data.replace(crlf, lf)).hexdigest()}\n" for rel, data in files)
+    return hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()
+
+
+def qwen4_patch_paths() -> list:
+    """Our patches, in the order they apply: in this checkout's patches/ (beside setup.py, wherever the install's own
+    folder is)."""
+    return [Path(__file__).resolve().parent / p for p in QWEN4_ENGINE_PATCHES]
+
+
+def qwen4_patch_bytes(paths) -> bytes:
+    """The patch files one after the other with LF line endings: a checkout that converts them (Git on Windows) is the
+    same patch.  Their files differ, so the whole is one diff."""
+    return b"".join(Path(p).read_bytes().replace(b"\r\n", b"\n") for p in paths)
+
+
+def qwen4_patch_sha256(paths) -> str:
+    """The SHA-256 of qwen4_patch_bytes()."""
+    return hashlib.sha256(qwen4_patch_bytes(paths)).hexdigest()
+
+
+def qwen4_patch_files(text: str) -> list:
+    """[(path below the tree's root, [hunk, ...])] of a unified diff that changes existing files or makes new ones (what
+    `git diff` writes for them: no renames, no deleted files).  A hunk is (first old line, [(" " | "-" | "+", text
+    without its line ending)]); a new file's one hunk starts at line 0.  ValueError: a diff of another kind."""
+    files, cur, hunk = [], None, None
+    rows = text.replace("\r\n", "\n").split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()                                     # the diff's last line ends with a line ending
+    for line in rows:
+        if line.startswith(("deleted file", "rename ", "Binary files", "GIT binary")):
+            raise ValueError(f"not a diff of changed files: {line}")
+        if line.startswith("diff --git "):
+            cur, hunk = None, None
+        elif line.startswith("--- ") and hunk is None:
+            cur = None
+        elif line.startswith("+++ ") and hunk is None:
+            name = line[4:].split("\t")[0]
+            if not name.startswith("b/"):
+                raise ValueError(f"unexpected path: {name}")
+            cur = (name[2:], [])
+            files.append(cur)
+        elif line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@", line)
+            if not m or cur is None:
+                raise ValueError(f"unexpected hunk header: {line}")
+            hunk = (int(m.group(1)), [])
+            cur[1].append(hunk)
+        elif hunk is not None and line[:1] in (" ", "-", "+"):
+            hunk[1].append((line[0], line[1:]))
+        elif hunk is not None and line.startswith("\\"):
+            raise ValueError("a diff with 'No newline at end of file' is not supported")
+    return files
+
+
+def qwen4_patch_text(original: str, hunks, reverse=False) -> str | None:
+    """`original` (LF endings) with the hunks applied (or taken out, `reverse`), each where its lines are, nearest its
+    place in the diff; None when a hunk's lines are not there."""
+    lines = original.split("\n")
+    shift = 0
+    for start, body in hunks:
+        old = [t for tag, t in body if tag in ((" ", "+") if reverse else (" ", "-"))]
+        new = [t for tag, t in body if tag in ((" ", "-") if reverse else (" ", "+"))]
+        want = start - 1 + shift
+        spots = [i for i in range(len(lines) - len(old) + 1) if lines[i:i + len(old)] == old]
+        if not spots:
+            return None
+        at = min(spots, key=lambda i: abs(i - want))
+        lines[at:at + len(old)] = new
+        shift += len(new) - len(old)
+    return "\n".join(lines)
+
+
+def qwen4_apply_patch(tree: Path, patch: str, reverse=False, check_only=False) -> bool:
+    """Our patch on upstream's tree (`tree` holds engine/): every file is read and patched first, and written only if
+    every hunk fitted.  A new file is made where there is none (with LF), and taken out again only where it is the
+    patch's to the byte.  True: it applied (or, with `check_only`, would have); False: it does not fit."""
+    done = {}
+    for rel, hunks in qwen4_patch_files(patch):
+        f = tree / rel
+        if len(hunks) == 1 and hunks[0][0] == 0:       # a new file
+            body = "\n".join(t for _tag, t in hunks[0][1]) + "\n"
+            have = f.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n") if f.is_file() else None
+            if (have != body) if reverse else (have is not None):
+                return False
+            done[f] = None if reverse else body
+            continue
+        try:
+            raw = f.read_bytes()
+        except OSError:
+            return False
+        crlf = b"\r\n" in raw
+        text = qwen4_patch_text(raw.decode("utf-8").replace("\r\n", "\n"), hunks, reverse)
+        if text is None:
+            return False
+        done[f] = text.replace("\n", "\r\n") if crlf else text
+    if not check_only:
+        for f, text in done.items():
+            if text is None:
+                f.unlink()
+            else:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(text.encode("utf-8"))
+    return True
+
+
+def qwen4_tree_state(tree: Path, patch: str) -> str:
+    """"patched" when upstream's tree already holds our patch, "plain" when the patch applies to it, "other" when it
+    does neither (another version of upstream, or edited files)."""
+    if qwen4_apply_patch(tree, patch, reverse=True, check_only=True):
+        return "patched"
+    return "plain" if qwen4_apply_patch(tree, patch, check_only=True) else "other"
+
+
+def unpack_qwen4_engine(archive: Path, dest: Path, expect: str | None = None) -> None:
+    """upstream's engine/ folder from GitHub's archive of the pinned commit into `dest` (replaced), after its files' hash
+    is checked: an archive whose files differ is refused before anything is written."""
+    expect = expect or QWEN4_ENGINE_FILES_SHA256
+    def inside(z):
+        names = [n for n in z.namelist() if not n.endswith("/")]
+        top = names[0].split("/")[0] + "/" if names else ""
+        return [(n, n[len(top) + len("engine/"):]) for n in names if n.startswith(top + "engine/")]
+    try:
+        with zipfile.ZipFile(archive) as z:
+            members = inside(z)
+            digest = qwen4_files_sha256((rel, z.read(n)) for n, rel in members) if members else ""
+            why = "" if members else "it has no engine/ folder"
+            if not why and digest == expect:
+                shutil.rmtree(dest, ignore_errors=True)
+                for n, rel in members:
+                    target = dest / "engine" / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(z.read(n))
+    except (zipfile.BadZipFile, OSError) as e:
+        why, digest = str(e), ""
+    if why or digest != expect:
+        archive.unlink(missing_ok=True)
+        archive.with_name(archive.name + ".done").unlink(missing_ok=True)
+        fail("upstream PolyStrata's archive cannot be read (" + why + ") - nothing was built" if why else
+             "upstream PolyStrata's archive is not the pinned one (its engine/ files' SHA-256 differs) - nothing was "
+             "built", "run setup again; if it repeats, report it with the log")
+
+
+def qwen4_engine_tree(src: Path | None, root: Path) -> tuple:
+    """(upstream's tree with our patch applied: the folder that holds engine/, what BUILD.json says of where it came from).
+    `src`: --qwen4-engine-src, a tree of upstream's (its root, or its engine/ folder) used as it is, with no download
+    and no patch where it already holds ours; else the pinned archive, downloaded, checked and patched."""
+    patch_files = qwen4_patch_paths()
+    try:
+        patch = qwen4_patch_bytes(patch_files).decode("utf-8")
+    except OSError:
+        patch = None
+    if patch is None or qwen4_patch_sha256(patch_files) != QWEN4_ENGINE_PATCH_SHA256:
+        fail(f"{QWEN4_ENGINE_PATCH} is not the patch this setup was written for (missing, or its SHA-256 differs)",
+             "restore it with git checkout, or run setup from a clean copy")
+    if src is not None:
+        tree = src.parent if src.name == "engine" and (src / "CMakeLists.txt").is_file() else src
+        if not (tree / "engine" / "CMakeLists.txt").is_file():
+            fail(f"--qwen4-engine-src {src}: no engine/CMakeLists.txt in it", "give upstream PolyStrata's folder")
+        state = qwen4_tree_state(tree, patch)
+        if state == "plain":
+            warn(f"{tree} is upstream's engine without FastStrata's patch: Qwen4 builds with it as it is (long "
+                 f"contexts with --kv-resident are slower, and no --conversation-disk; {QWEN4_ENGINE_PATCH} fix that)")
+        elif state == "other":
+            warn(f"{tree} is neither upstream's engine at {QWEN4_ENGINE_COMMIT[:7]} nor that with FastStrata's patch: "
+                 "Qwen4 builds with it as it is, untested")
+        else:
+            ok(f"{tree}: upstream's engine with FastStrata's patch")
+        return tree, {"upstream": "local tree", "tree": str(tree), "tree_patched": state == "patched"}
+    tree = root / QWEN4_SOURCE_DIR
+    mark = tree / ".faststrata-qwen4-engine"
+    want = QWEN4_ENGINE_COMMIT + " " + QWEN4_ENGINE_PATCH_SHA256
+    if mark.is_file() and mark.read_text(encoding="utf-8").strip() == want and (tree / "engine" / "CMakeLists.txt").is_file():
+        ok(f"upstream's engine {QWEN4_ENGINE_COMMIT[:7]} with FastStrata's patch already in {tree}")
+    else:
+        archive = root / "downloads" / f"polystrata-{QWEN4_ENGINE_COMMIT[:12]}.zip"
+        download(f"{QWEN4_ENGINE_REPO}/archive/{QWEN4_ENGINE_COMMIT}.zip", archive, "upstream PolyStrata's engine")
+        unpack_qwen4_engine(archive, tree)
+        drop_archive(archive)
+        if not qwen4_apply_patch(tree, patch):
+            shutil.rmtree(tree, ignore_errors=True)
+            fail(f"{QWEN4_ENGINE_PATCH} does not apply to upstream's engine at {QWEN4_ENGINE_COMMIT[:7]}",
+                 "report it with the log")
+        mark.write_text(want + "\n", encoding="utf-8")
+        ok(f"upstream's engine {QWEN4_ENGINE_COMMIT[:7]} (its files' SHA-256 checked) with FastStrata's patch in {tree}")
+    return tree, {"upstream": QWEN4_ENGINE_COMMIT, "tree": str(tree), "tree_patched": True}
+
+
+def qwen4_tree_version(tree: Path) -> str | None:
+    """The engine's own version: `project(strata VERSION x)` in the tree's engine/CMakeLists.txt (BUILD.json's "version",
+    which the server shows)."""
+    try:
+        m = re.search(r"project\(strata VERSION ([\d.]+)", (tree / "engine" / "CMakeLists.txt").read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def qwen4_engine_ready(eng: Path, meta: dict, src: Path | None, cards: set, toolkit: int) -> bool:
+    """Whether the engine in `eng` is the pinned one built for these cards: no rebuild, no download."""
+    return (src is None and (eng / POLY_EXE).is_file() and meta.get("upstream") == QWEN4_ENGINE_COMMIT
+            and meta.get("patch_sha256") == QWEN4_ENGINE_PATCH_SHA256 and int(meta.get("toolkit", 13)) == toolkit
+            and cards <= {int(x) for x in meta.get("archs", [])})
+
+
+def build_qwen4_engine(gpu, yes, src: Path | None = None, toolkit=13, root: Path | None = None) -> Path:
+    """Qwen4's engine in engine-poly-qwen4/ (under `root`, ROOT by default): upstream PolyStrata's at the pinned
+    commit with our patch, built for this PC's cards with the tools build_engine_poly() installs; BUILD.json says the
+    commit, the patch's SHA-256, the cards and the GGUF architectures.  Built again only when one of them changed;
+    with `src` (--qwen4-engine-src) the tree given is built as it is (CMake does only what changed).  Returns the
+    folder."""
+    root = root or ROOT
+    eng = root / QWEN4_ENGINE_DIR
+    eng.mkdir(parents=True, exist_ok=True)
+    stamp = eng / "BUILD.json"
+    meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+    cards = {int(x) for x in gpu.get("archs", [gpu["arch"]])}
+    if qwen4_engine_ready(eng, meta, src, cards, toolkit):
+        ok("Qwen4's engine already built for this PC")
+        return eng
+    archs = sorted(cards | ({int(x) for x in meta.get("archs", [])} if meta.get("upstream") == QWEN4_ENGINE_COMMIT
+                            and src is None and int(meta.get("toolkit", 13)) == toolkit else set()))
+    tree, origin = qwen4_engine_tree(src, root)
+    nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit,
+                                        "need_cuda": (12, 8) if max(archs) >= 120 else (12, 0)}, yes)
+    say("  Compiling Qwen4's engine for your GPU (upstream PolyStrata's with FastStrata's patch; some minutes, once) ...")
+    bdir = root / QWEN4_BUILD_DIR
+    defs = ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF",
+            f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(str(x) for x in archs)}", f"-DCMAKE_CUDA_COMPILER={nvcc}"]
+    cmake_build(tree / "engine", bdir, "strata-poly", defs, vcvars, "build-strata-poly-qwen4.bat")
+    shutil.copy2(bdir / POLY_EXE, eng / POLY_EXE)
+    bindir = Path(nvcc).parent
+    dirs = [str(x) for x in (bindir, bindir / "x64", bindir.parent / "lib64") if x.is_dir()]
+    if toolkit == 13:
+        dirs += [d for d in cuda_lib_dirs(13) if d not in dirs]
+    stamp.write_text(json.dumps({"source": "local", **origin, "patch_sha256": QWEN4_ENGINE_PATCH_SHA256,
+                                 "archs": archs, "cuda_dirs": dirs, "toolkit": toolkit,
+                                 "families": list(QWEN4_ENGINE_ARCHS), "version": qwen4_tree_version(tree)}, indent=1),
+                     encoding="utf-8")
+    ok(f"Qwen4's engine compiled: {eng / POLY_EXE}")
+    return eng
+
+
 def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted, picks=None) -> int:
     """Steps 2 to 7 for a model of strata-poly (docs/GLM.md, docs/BACKENDS.md): its questions, the Python
     packages, the engine (ready-made or compiled here), the model file, its tokenizer and expert profile, the run
@@ -6969,13 +7405,22 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     step(4, "the strata-poly engine")
     llama = get_llama_cpp()
     ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py, ggml)")
-    if not a.build and not hip and cuda_tk != 12:
-        get_poly_prebuilt(gpu)
-    # the image encoder as the model that wants most of it has it: on the GPU, else on the CPU
-    vision = next((v for v in ("gpu", "cpu") if any(p["vision"] == v for p in plans)), "none")
-    eng = build_engine_poly_hip(gpu, llama) if hip else build_engine_poly(gpu, a.yes, llama, vision, cuda_tk)
-    lib_dirs = engine_lib_dirs(eng)
-    ok(f"engine: {eng / POLY_EXE}")
+    own = [p for p in plans if p["fam"].get("own_engine")]   # FASTSTRATA QWEN4-ENGINE: Qwen4's engine is another one
+    eng = lib_dirs = None
+    if len(own) < len(plans):
+        if not a.build and not hip and cuda_tk != 12:
+            get_poly_prebuilt(gpu)
+        # the image encoder as the model that wants most of it has it: on the GPU, else on the CPU
+        vision = next((v for v in ("gpu", "cpu") if any(p["vision"] == v for p in plans)), "none")
+        eng = build_engine_poly_hip(gpu, llama) if hip else build_engine_poly(gpu, a.yes, llama, vision, cuda_tk)
+        lib_dirs = engine_lib_dirs(eng)
+        ok(f"engine: {eng / POLY_EXE}")
+    if own:
+        src = getattr(a, "qwen4_engine_src", None)
+        qeng = build_qwen4_engine(gpu, a.yes, Path(src) if src else None, 13)
+        for p in own:
+            p["engine"] = (qeng, engine_lib_dirs(qeng))
+        ok(f"Qwen4's engine: {qeng / POLY_EXE}")
 
     # FASTSTRATA MULTI: one model's stop (a download, a check) leaves it; the ones done are kept, the rest go on
     global SOFT_FAIL
@@ -7060,6 +7505,11 @@ def poly_choices(a, pick, gpu, hip, cuda_tk, multi, ram, elsewhere, adopted, sha
         if hip and WIN:
             fail(f"{title} has no AMD engine for Windows: its HIP engine is compiled on Linux",
                  "choose another model for this card, or run setup on Linux")
+        if hip and fam.get("cuda_only"):               # Qwen4: its forward pass was run on NVIDIA cards only
+            fail(f"{title} runs on NVIDIA cards only for now: its forward pass was run with CUDA alone, and was neither "
+                 "built nor run for AMD cards", "choose Qwen3.6-35B-A3B or Ornith 1.5 for this card, or use an NVIDIA card")
+        if multi and fam.get("cuda_only"):
+            warn(f"{title} on several cards (a layer split) has not been tried")
         if hip and family in ("glm", "deepseek", "gemma4", "tiel"):   # the engine runs on the AMD card, these models not yet
             warn(f"{title} on the AMD card has not been tried: the engine runs there, this model was not")
         if cuda_tk == 12:
@@ -7112,7 +7562,7 @@ def poly_choices(a, pick, gpu, hip, cuda_tk, multi, ram, elsewhere, adopted, sha
         for i, m in enumerate(names, 1):
             pr = FASTSTRATA_PRESETS.get((family, m), {})
             say(f"  {i}) {pr.get('name', m):8s} ({m}), download {sizes[m]['download_gb']:.0f} GB: "
-                f"{faststrata_fit_text(family, m, ram, vram)}; {pr.get('tok_s_37k', '?')} tok/s; {pr.get('quality', '')}"
+                f"{faststrata_fit_text(family, m, ram, vram)}; {preset_speed(pr)}; {pr.get('quality', '')}"
                 + ("   (recommended)" if m == model else ""))
         model = names[int(ask("Which one?", [str(i) for i in range(1, len(names) + 1)], str(names.index(model) + 1),
                               a.yes)) - 1]
@@ -7251,7 +7701,12 @@ def poly_choices(a, pick, gpu, hip, cuda_tk, multi, ram, elsewhere, adopted, sha
     kv = ("f16", 1024)
     if kind and mode == "on":
         cache, batch, fits = poly_kv_plan(fam, d, ctx, room)
-        if cache != "f16" and hip:
+        if fam.get("own_engine"):                      # FASTSTRATA QWEN4-ENGINE: --kv q8_0, the rest of it in RAM
+            kv = ("q8", batch)
+            ok(f"attention cache: 8 bits (--kv q8_0), " + (
+                f"the newest {QWEN4_RESIDENT // 1024}K positions in VRAM and the rest pinned in RAM (--kv-resident)"
+                if ctx > QWEN4_RESIDENT_ABOVE else "all of it in VRAM"))
+        elif cache != "f16" and hip:
             say(f"  A {ctx // 1024}K prompt does not fit the card with the attention cache in 16 bits, by setup's "
                 "estimate (--kv-q8, which halves it, is not built for AMD cards)")
         elif cache in ("q4", "q4k4") and fast and ctx <= fit_ctx:
@@ -7283,7 +7738,8 @@ def poly_choices(a, pick, gpu, hip, cuda_tk, multi, ram, elsewhere, adopted, sha
                    "card runs 144K so.")
             detail(f"  It is lossy: {POLY_KV_COST['q8']} (docs/OPTIMIZATION_LOG.md, step 9).")
             kv = ("q8", batch)                         # the measured setting of the 6 GB laptop: not a question
-            ok(f"attention cache: 8 bits, so {ctx // 1024}K fits this card (as on the 6 GB test laptop)")
+            ok(f"attention cache: 8 bits, so {ctx // 1024}K fits this card" +
+               (" (as on the 6 GB test laptop)" if d.get("measured", True) else ""))
         fits = fits and kv[0] == cache                 # a cache of more bits than the plan's does not fit
         if not fits:
             warn(f"a prompt that fills the {ctx // 1024}K context leaves less than {POLY_EXPERT_FLOOR_GB} GB of VRAM "
@@ -7364,6 +7820,8 @@ def poly_install(a, p, gpu, hip, multi, ram, data, elsewhere, port, cuda_tk, lla
     gguf = shards[0]
     which = f"{title} {model}"
     several = nth[1] > 1
+    if p.get("engine"):                                # FASTSTRATA QWEN4-ENGINE: this model's own engine
+        eng, lib_dirs = p["engine"]
 
     step(5, f"downloading {which}" + (f" ({nth[0]} of {nth[1]})" if several else ""))
     if not p["have_model"]:
@@ -7441,9 +7899,14 @@ def poly_install(a, p, gpu, hip, multi, ram, data, elsewhere, port, cuda_tk, lla
            "outside VRAM (--threads in the config)")
     # FastStrata's speedups this PC, card and preset take, where the engine built here has them
     folder = data / "conversations"                    # --conversation-disk, where the disk has room for it
-    items, notes = poly_speedups(family, mode, d, gpu, hip, multi, ram, p["need_ram"], cpu_info()[1], cpu_threads(),
-                                 cores, kv, conv, (folder, free_gb(data)))
-    poly_add_speedups(args, items, notes, eng / POLY_EXE, which, bool(d.get("measured")))
+    if fam.get("own_engine"):                          # FASTSTRATA QWEN4-ENGINE: upstream's options, not ours
+        has_disk = "--conversation-disk" in poly_engine_flags(eng / POLY_EXE)
+        args += qwen4_engine_args(args, ctx, mode, cpu_threads(), cores, conv, which,
+                                  (folder, free_gb(data) if conv else None, has_disk))
+    else:
+        items, notes = poly_speedups(family, mode, d, gpu, hip, multi, ram, p["need_ram"], cpu_info()[1],
+                                     cpu_threads(), cores, kv, conv, (folder, free_gb(data)))
+        poly_add_speedups(args, items, notes, eng / POLY_EXE, which, bool(d.get("measured")))
     cfg_path = p["cfg_path"]
     cfg = {"exe": str(eng / POLY_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "display_name": which,
@@ -7491,8 +7954,8 @@ def poly_install(a, p, gpu, hip, multi, ram, data, elsewhere, port, cuda_tk, lla
 # OpenCode where it is missing, and makes a desktop shortcut for the gateway's app.  The gateway is pinned: one commit,
 # checked by the SHA-256 of its files (GitHub may recompress an archive, the files stay), never "the latest".
 GATEWAY_REPO = "https://github.com/Jarson1408/FastStrata-Gateway"
-GATEWAY_COMMIT = "47f4cd86d9efddc37a46a4e325c5fa94ab94e125"
-GATEWAY_FILES_SHA256 = "bb0046390549a1358141772e9f0180b9998f8b4779f8fb7e697afd680d9c8e7e"   # gateway_files_sha256()
+GATEWAY_COMMIT = "fddb318a75954a9d5d2bbf105f752ee45c5eb825"
+GATEWAY_FILES_SHA256 = "4b2889c2fbe081c7f129193a795f559db4a93375ccae2cfc7b375261d9636f61"   # gateway_files_sha256()
 GATEWAY_DIR = ROOT / "gateway"
 GATEWAY_MARK = ".faststrata-gateway-commit"
 GATEWAY_PYTHON = (3, 12)                               # the gateway's pyproject.toml: requires-python >=3.12
@@ -7505,7 +7968,11 @@ GATEWAY_MODELS = {("qwen36", "UD-Q4_K_M"): ("qwen3.6-35b-a3b", "Qwen3.6 35B-A3B 
                   ("qwen36", "UD-Q3_K_M"): ("qwen3.6-35b-a3b-q3", "Qwen3.6 35B-A3B UD-Q3_K_M", 16384),
                   ("ornith", "APEX-I-QUALITY"): ("ornith-1.5-35b-a3b", "Ornith 1.5 35B-A3B APEX-I-QUALITY", 8192),
                   ("ornith", "APEX-I-COMPACT"): ("ornith-1.5-35b-a3b-compact", "Ornith 1.5 35B-A3B APEX-I-COMPACT",
-                                                 8192)}
+                                                 8192),
+                  ("qwen4", "UD-Q4_K_XL"): ("qwen4-35b-a3b", "Qwen4 35B-A3B", 16384)}
+# The gateway's family and sampling of a model that is not Qwen3's: Qwen4 has its own chat format, and its sampling
+# (the model card's, by thinking mode) is the family's, so the entry carries none (the gateway's own preset says the same)
+GATEWAY_FAMILY = {("qwen4", "UD-Q4_K_XL"): ("qwen4", {})}
 QWEN_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "min_p": 0.05}   # Qwen's for thinking mode, as the preset's
 
 
@@ -7685,9 +8152,10 @@ def gateway_models(configs) -> list:
             continue
         model_id, label, output = entry
         output = min(ch.get("max_output") or output, ch["context"] // 4)   # chosen at setup, else the preset's
+        gw_family, gw_sampling = GATEWAY_FAMILY.get((ch["family"], ch["model"]), ("qwen3", QWEN_SAMPLING))
         models.append({"id": model_id, "label": label, "engine": "polystrata", "upstream": ENGINE_URL,
-                       "target": cfg.name, "family": "qwen3", "n_ctx": ch["context"], "context_reserve": output,
-                       "max_n_predict": output, "max_output": output, "sampling": dict(QWEN_SAMPLING),
+                       "target": cfg.name, "family": gw_family, "n_ctx": ch["context"], "context_reserve": output,
+                       "max_n_predict": output, "max_output": output, "sampling": dict(gw_sampling),
                        "temperature_floor": 0.6})
     return models
 
@@ -8524,6 +8992,11 @@ def main() -> int:
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
+    ap.add_argument("--qwen4-engine-src", metavar="PATH",
+                    help="Qwen4: build its engine from this tree of upstream PolyStrata's (its folder, or its engine/ "
+                         "folder) as it is, with no download and no patch where it already holds FastStrata's "
+                         f"({QWEN4_ENGINE_PATCH}); default: upstream's archive of the pinned commit "
+                         f"({QWEN4_ENGINE_COMMIT[:7]}), downloaded, checked, patched and built")
     ap.add_argument("--speedups", choices=list(POLY_SPEEDUPS),
                     help="Qwen3.6-35B-A3B and Ornith 1.5: FastStrata's speedups, each where this PC and the preset "
                          "take it (docs/OPTIMIZATION_LOG.md; measured with Qwen3.6 UD-Q4_K_M). on (default): written "
@@ -8926,8 +9399,9 @@ def main() -> int:
             fd = FAMILIES[f]
             for m, d in fd["models"].items():
                 if hip:
-                    any_fits = any_fits or poly_fits(d, ram, gpu["vram_gb"], hip)
-                    verdict = poly_verdict(d, ram, gpu["vram_gb"], hip, bool(fd.get("windows")))
+                    any_fits = any_fits or (poly_fits(d, ram, gpu["vram_gb"], hip) and not fd.get("cuda_only"))
+                    verdict = poly_verdict(d, ram, gpu["vram_gb"], hip, bool(fd.get("windows")),
+                                           bool(fd.get("cuda_only")))
                 else:                                  # FASTSTRATA UX: what was measured, as the install's menu says
                     any_fits = any_fits or bool(faststrata_fit(f, m, ram, gpu["vram_gb"])[0])
                     verdict = faststrata_fit_text(f, m, ram, gpu["vram_gb"])
@@ -8969,9 +9443,10 @@ def main() -> int:
             say(f"  {m:8s} needs ~{d['ram_gb']} GB RAM: {verdict}")
         for f, fd in FAMILIES.items():                  # the families with sizes of their own
             for m, d in fd.get("models", {}).items():
-                any_fits = any_fits or poly_fits(d, ram, gpu["vram_gb"], hip)
+                any_fits = any_fits or (poly_fits(d, ram, gpu["vram_gb"], hip) and not (hip and fd.get("cuda_only")))
                 note = preset_note(d) if f in FASTSTRATA_FAMILIES else " - not supported by FastStrata"
-                say(f"  {fd['title']} {m}: {poly_verdict(d, ram, gpu['vram_gb'], hip, bool(fd.get('windows')))}{note}")
+                say(f"  {fd['title']} {m}: "
+                    f"{poly_verdict(d, ram, gpu['vram_gb'], hip, bool(fd.get('windows')), bool(fd.get('cuda_only')))}{note}")
         if not any_fits:
             # #977: every size says "does not fit", so the verdict says so too (and the exit code, for scripts). It only
             # reports: --model NAME --yes still installs one anyway.

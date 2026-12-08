@@ -19,8 +19,8 @@ import setup  # noqa: E402
 
 class FamilyOrder(unittest.TestCase):
     def test_the_menu_order_on_nvidia(self):
-        # FastStrata's two families (the Strata engine's and qwen36-strata are installed by --family only)
-        self.assertEqual(setup.menu_families(False), ["qwen36", "ornith"])
+        # FastStrata's families (the Strata engine's and qwen36-strata are installed by --family only)
+        self.assertEqual(setup.menu_families(False), ["qwen36", "ornith", "qwen4"])
 
     def test_the_families_faststrata_does_not_support_are_installed_by_name_only(self):
         for f in ("qwen", "swift", "coder", "unsloth", "nvfp4", "glm", "deepseek", "gemma4", "tiel", "qwen36-strata"):
@@ -28,7 +28,8 @@ class FamilyOrder(unittest.TestCase):
             self.assertNotIn(f, setup.menu_families(False) + setup.menu_families(True))
             self.assertIn("not supported by FastStrata", setup.unsupported_note(f))
         self.assertIn("github.com/Niko1221/Strata", setup.unsupported_note("qwen"))
-        self.assertEqual((setup.unsupported_note("qwen36"), setup.unsupported_note("ornith")), ("", ""))
+        self.assertEqual([setup.unsupported_note(f) for f in ("qwen36", "ornith", "qwen4")], ["", "", ""])
+        self.assertIn("Qwen4-35B-A3B", setup.unsupported_note("gemma4"))
 
     def test_the_default_stays_the_first_family(self):
         self.assertEqual(setup.menu_families(False)[0], "qwen36")
@@ -37,7 +38,7 @@ class FamilyOrder(unittest.TestCase):
     def test_nvfp4_is_not_listed_on_amd_and_intel(self):
         fams = setup.menu_families(True)
         self.assertNotIn("nvfp4", fams)
-        self.assertEqual(fams, ["qwen36", "ornith"])
+        self.assertEqual(fams, ["qwen36", "ornith"])      # Qwen4's forward pass was run on NVIDIA cards only
         self.assertIn("nvfp4", setup.FAMILIES)             # --family nvfp4 still exists, and says why not
 
     def test_the_unsloth_line_names_the_alternative_on_amd_and_intel(self):

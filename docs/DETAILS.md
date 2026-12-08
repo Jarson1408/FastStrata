@@ -701,6 +701,7 @@ The server listens on `http://127.0.0.1:8080` (change with `--port` in setup, or
 | OpenAI Chat Completions (stream and non-stream, tools) | `POST /v1/chat/completions` |
 | Anthropic Messages (stream and non-stream, tools) | `POST /v1/messages` |
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
+| llama.cpp's completion and tokenizer (what the FastStrata Gateway sends); pictures as `multimodal_data` (base64, in order) beside one `<__media__>` each in the prompt, where the server has its image encoder, and `/health` then says `"completion_media": true` | `POST /completion`, `POST /v1/completions`, `POST /tokenize`, `POST /v1/tokenize` |
 | Model list / health | `GET /v1/models`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
 | What the model is doing right now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |

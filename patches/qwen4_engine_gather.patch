@@ -1,0 +1,332 @@
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index a0c5d9e3a..48a33e630 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -1112,22 +1112,37 @@ void Qwen4::alloc_caches() {
+             slots_[(size_t) order[idx]].next_attn_slot = next_s;
+         }
+         if (qsa_sel_cap_ > 0) {
+-            h_sel_ids_ = (int32_t*) hmalloc((size_t) rows_ * (size_t) qsa_sel_cap_ * sizeof(int32_t), "QSA host sel_ids");
+-            h_sel_count_ = (int32_t*) hmalloc((size_t) rows_ * sizeof(int32_t), "QSA host sel_count");
+             if (nvfp4_kv()) {
++                // NVFP4 keeps upstream's host gather (the CPU copies each token's selected rows).
++                h_sel_ids_ = (int32_t*) hmalloc((size_t) rows_ * (size_t) qsa_sel_cap_ * sizeof(int32_t),
++                                                "QSA host sel_ids");
++                h_sel_count_ = (int32_t*) hmalloc((size_t) rows_ * sizeof(int32_t), "QSA host sel_count");
+                 h_qsa_k_ = hmalloc((size_t) qsa_sel_cap_ * nvfp4_row, "QSA gather k_nvfp4");
+                 h_qsa_v_ = hmalloc((size_t) qsa_sel_cap_ * nvfp4_row, "QSA gather v_nvfp4");
+-            } else if (opt_.kv_format == KvFmt::kQ4_0) {
+-                h_qsa_k_ = hmalloc((size_t) qsa_sel_cap_ * q4_row, "QSA gather k_q4");
+-                h_qsa_v_ = hmalloc((size_t) qsa_sel_cap_ * q4_row, "QSA gather v_q4");
+-            } else if (opt_.kv_format == KvFmt::kQ8_0) {
+-                h_qsa_k_ = hmalloc((size_t) qsa_sel_cap_ * codes_row, "QSA gather k_codes");
+-                h_qsa_v_ = hmalloc((size_t) qsa_sel_cap_ * codes_row, "QSA gather v_codes");
+-                h_qsa_ks_ = hmalloc((size_t) qsa_sel_cap_ * scales_row, "QSA gather k_scales");
+-                h_qsa_vs_ = hmalloc((size_t) qsa_sel_cap_ * scales_row, "QSA gather v_scales");
+             } else {
+-                h_qsa_k_ = hmalloc((size_t) qsa_sel_cap_ * row, "QSA gather keys");
+-                h_qsa_v_ = hmalloc((size_t) qsa_sel_cap_ * row, "QSA gather vals");
++                // The other formats: the union of the selected granules of up to kGsGroup tokens is copied from
++                // pinned RAM by a kernel (attn_stream_qsa()).
++                int g_min = 0;
++                for (const Block& B : blocks_)
++                    if (B.idx_block > 0 && (g_min == 0 || B.idx_block < g_min)) g_min = B.idx_block;
++                const size_t grows = (size_t) kGsGroup * (size_t) (qsa_sel_cap_ + 1);
++                gs_table_n_ = (opt_.max_context + g_min - 1) / g_min + 2;
++                gs_table_ = (int32_t*) dmalloc((size_t) gs_table_n_ * sizeof(int32_t), "QSA gather table");
++                gs_list_ = (int32_t*) dmalloc((size_t) kGsGroup * (size_t) (idx_top_k_ / g_min + 2) * sizeof(int32_t),
++                                              "QSA gather list");
++                gs_count_ = (int32_t*) dmalloc(sizeof(int32_t), "QSA gather count");
++                if (opt_.kv_format == KvFmt::kQ4_0) {
++                    gs_stage_.k_q4 = (block_q4_0*) dmalloc(grows * q4_row, "QSA gather stage k_q4");
++                    gs_stage_.v_q4 = (block_q4_0*) dmalloc(grows * q4_row, "QSA gather stage v_q4");
++                } else if (opt_.kv_format == KvFmt::kQ8_0) {
++                    gs_stage_.k_codes = (int8_t*) dmalloc(grows * codes_row, "QSA gather stage k_codes");
++                    gs_stage_.k_scales = (uint16_t*) dmalloc(grows * scales_row, "QSA gather stage k_scales");
++                    gs_stage_.v_codes = (int8_t*) dmalloc(grows * codes_row, "QSA gather stage v_codes");
++                    gs_stage_.v_scales = (uint16_t*) dmalloc(grows * scales_row, "QSA gather stage v_scales");
++                } else {
++                    gs_stage_.keys = (uint16_t*) dmalloc(grows * row, "QSA gather stage keys");
++                    gs_stage_.vals = (uint16_t*) dmalloc(grows * row, "QSA gather stage vals");
++                }
+             }
+         }
+     }
+@@ -2430,18 +2445,19 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
+                           score_, score_floats_, head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_);
+             continue;
+         }
+-        ck(cudaMemcpyAsync(h_sel_ids_, qsa_sel_ids_, (size_t) m * (size_t) qsa_sel_cap_ * sizeof(int32_t),
+-                           cudaMemcpyDeviceToHost, cs(st_)), "qsa sel_ids d2h");
+-        ck(cudaMemcpyAsync(h_sel_count_, qsa_sel_count_, (size_t) m * sizeof(int32_t),
+-                           cudaMemcpyDeviceToHost, cs(st_)), "qsa sel_count d2h");
+-        ck(cudaStreamSynchronize(cs(st_)), "qsa stream gather sync");
+         KvStage& S = kv_stage_[0];
+-        for (int t = 0; t < m; ++t) {
+-            const int cnt = h_sel_count_[t];
+-            const int32_t* ids = h_sel_ids_ + (size_t) t * (size_t) qsa_sel_cap_;
+ #if !defined(STRATA_GPU_METAL)
+-            if (nvfp4_kv()) {
+-                const size_t nvfp4_row = nvfp4_row_bytes();
++        if (nvfp4_kv()) {
++            // NVFP4 keeps upstream's host gather: the selection comes to the host, the CPU copies each token's rows.
++            ck(cudaMemcpyAsync(h_sel_ids_, qsa_sel_ids_, (size_t) m * (size_t) qsa_sel_cap_ * sizeof(int32_t),
++                               cudaMemcpyDeviceToHost, cs(st_)), "qsa sel_ids d2h");
++            ck(cudaMemcpyAsync(h_sel_count_, qsa_sel_count_, (size_t) m * sizeof(int32_t),
++                               cudaMemcpyDeviceToHost, cs(st_)), "qsa sel_count d2h");
++            ck(cudaStreamSynchronize(cs(st_)), "qsa stream gather sync");
++            const size_t nvfp4_row = nvfp4_row_bytes();
++            for (int t = 0; t < m; ++t) {
++                const int cnt = h_sel_count_[t];
++                const int32_t* ids = h_sel_ids_ + (size_t) t * (size_t) qsa_sel_cap_;
+                 for (int j = 0; j < cnt; ++j) {
+                     const size_t c = (size_t) ids[j];
+                     std::memcpy((uint8_t*) h_qsa_k_ + (size_t) j * nvfp4_row, CS.h_k_nvfp4 + c * nvfp4_row, nvfp4_row);
+@@ -2455,46 +2471,54 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int, int64_t pos, int n, co
+                                 out + (size_t) (off + t) * hq, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                                 attn_scale_, st_);
+                 ck(cudaStreamSynchronize(cs(st_)), "qsa token sync");
+-                continue;
+             }
++            continue;
++        }
+ #endif
++        // The union of the selected granules of up to kGsGroup tokens is listed once and copied from pinned RAM by a
++        // kernel; each token's rows are then laid out in its selection order for the dense attend(). No host sync.
++        const int gran_cap_tok = top_blocks + 1;
++        for (int g0 = 0; g0 < m; g0 += kGsGroup) {
++            const int gm = std::min(kGsGroup, m - g0);
++            const int32_t* g_ids = qsa_sel_ids_ + (size_t) g0 * (size_t) qsa_sel_cap_;
++            const int32_t* g_cnt = qsa_sel_count_ + g0;
++            QsaGatherSet set;
+             if (opt_.kv_format == KvFmt::kQ4_0) {
+-                for (int j = 0; j < cnt; ++j) {
+-                    const size_t c = (size_t) ids[j];
+-                    std::memcpy((uint8_t*) h_qsa_k_ + (size_t) j * q4_row, (const uint8_t*) CS.h_k_q4 + c * q4_row, q4_row);
+-                    std::memcpy((uint8_t*) h_qsa_v_ + (size_t) j * q4_row, (const uint8_t*) CS.h_v_q4 + c * q4_row, q4_row);
+-                }
+-                ck(cudaMemcpyAsync(S.k_q4, h_qsa_k_, (size_t) cnt * q4_row, cudaMemcpyHostToDevice, cs(st_)), "qsa k_q4");
+-                ck(cudaMemcpyAsync(S.v_q4, h_qsa_v_, (size_t) cnt * q4_row, cudaMemcpyHostToDevice, cs(st_)), "qsa v_q4");
+-                dequant_q4_to_q8(S.k_q4, S.k_codes, S.k_scales, (int) kv_stride, cnt, st_);
+-                dequant_q4_to_q8(S.v_q4, S.v_codes, S.v_scales, (int) kv_stride, cnt, st_);
++                set.n = 2;
++                set.c[0] = {CS.h_k_q4, gs_stage_.k_q4, S.k_q4, q4_row};
++                set.c[1] = {CS.h_v_q4, gs_stage_.v_q4, S.v_q4, q4_row};
+             } else if (opt_.kv_format == KvFmt::kQ8_0) {
+-                for (int j = 0; j < cnt; ++j) {
+-                    const size_t c = (size_t) ids[j];
+-                    std::memcpy((uint8_t*) h_qsa_k_ + (size_t) j * crow, (const uint8_t*) CS.h_k_codes + c * crow, crow);
+-                    std::memcpy((uint8_t*) h_qsa_ks_ + (size_t) j * srow, (const uint8_t*) CS.h_k_scales + c * srow, srow);
+-                    std::memcpy((uint8_t*) h_qsa_v_ + (size_t) j * crow, (const uint8_t*) CS.h_v_codes + c * crow, crow);
+-                    std::memcpy((uint8_t*) h_qsa_vs_ + (size_t) j * srow, (const uint8_t*) CS.h_v_scales + c * srow, srow);
+-                }
+-                ck(cudaMemcpyAsync(S.k_codes, h_qsa_k_, (size_t) cnt * crow, cudaMemcpyHostToDevice, cs(st_)), "qsa kc");
+-                ck(cudaMemcpyAsync(S.k_scales, h_qsa_ks_, (size_t) cnt * srow, cudaMemcpyHostToDevice, cs(st_)), "qsa ks");
+-                ck(cudaMemcpyAsync(S.v_codes, h_qsa_v_, (size_t) cnt * crow, cudaMemcpyHostToDevice, cs(st_)), "qsa vc");
+-                ck(cudaMemcpyAsync(S.v_scales, h_qsa_vs_, (size_t) cnt * srow, cudaMemcpyHostToDevice, cs(st_)), "qsa vs");
++                set.n = 4;
++                set.c[0] = {CS.h_k_codes, gs_stage_.k_codes, S.k_codes, crow};
++                set.c[1] = {CS.h_k_scales, gs_stage_.k_scales, S.k_scales, srow};
++                set.c[2] = {CS.h_v_codes, gs_stage_.v_codes, S.v_codes, crow};
++                set.c[3] = {CS.h_v_scales, gs_stage_.v_scales, S.v_scales, srow};
+             } else {
+-                for (int j = 0; j < cnt; ++j) {
+-                    const size_t c = (size_t) ids[j];
+-                    std::memcpy((uint8_t*) h_qsa_k_ + (size_t) j * f16_row, (const uint8_t*) CS.h_keys + c * f16_row, f16_row);
+-                    std::memcpy((uint8_t*) h_qsa_v_ + (size_t) j * f16_row, (const uint8_t*) CS.h_vals + c * f16_row, f16_row);
++                set.n = 2;
++                set.c[0] = {CS.h_keys, gs_stage_.keys, S.keys, f16_row};
++                set.c[1] = {CS.h_vals, gs_stage_.vals, S.vals, f16_row};
++            }
++            q4_qsa_gather_plan(g_ids, qsa_sel_cap_, g_cnt, gm, B.idx_block, gs_table_, gs_table_n_, gs_list_,
++                               gs_count_, st_);
++            q4_qsa_gather_copy(set, gs_list_, gs_count_, B.idx_block, opt_.max_context, gm * gran_cap_tok, st_);
++            for (int t = g0; t < g0 + gm; ++t) {
++                // The token's row count (what q4_qsa_topk wrote to sel_count): all of its cells, or top blocks + tail.
++                const int64_t n_kv_t = pos + off + t + 1;
++                const int64_t nv = n_kv_t / B.idx_block;
++                const int cnt = (int) (nv <= top_blocks ? n_kv_t : (int64_t) top_blocks * B.idx_block +
++                                                                       (n_kv_t - nv * B.idx_block));
++                q4_qsa_gather_assemble(set, qsa_sel_ids_ + (size_t) t * (size_t) qsa_sel_cap_, qsa_sel_count_ + t,
++                                       gs_table_, B.idx_block, qsa_sel_cap_, st_);
++                if (opt_.kv_format == KvFmt::kQ4_0) {
++                    dequant_q4_to_q8(S.k_q4, S.k_codes, S.k_scales, (int) kv_stride, cnt, st_);
++                    dequant_q4_to_q8(S.v_q4, S.v_codes, S.v_scales, (int) kv_stride, cnt, st_);
+                 }
+-                ck(cudaMemcpyAsync(S.keys, h_qsa_k_, (size_t) cnt * f16_row, cudaMemcpyHostToDevice, cs(st_)), "qsa k16");
+-                ck(cudaMemcpyAsync(S.vals, h_qsa_v_, (size_t) cnt * f16_row, cudaMemcpyHostToDevice, cs(st_)), "qsa v16");
++                // Attend over contiguous rows [0..cnt) using dense attend() for this 1 token.
++                attend(q + (size_t) (off + t) * hq, q8 ? nullptr : S.keys, q8 ? nullptr : S.vals, cnt - 1, 1,
++                       score_, 1, out + (size_t) (off + t) * hq, head_dim_, n_head_, n_kv_, attn_scale_, st_,
++                       0, 0, false, nullptr, 0, score_floats_,
++                       q8 ? Kvq8{S.k_codes, S.k_scales} : Kvq8{}, q8 ? Kvq8{S.v_codes, S.v_scales} : Kvq8{});
+             }
+-            // Attend over contiguous rows [0..cnt) using dense attend() for this 1 token!
+-            attend(q + (size_t) (off + t) * hq, q8 ? nullptr : S.keys, q8 ? nullptr : S.vals, cnt - 1, 1,
+-                   score_, 1, out + (size_t) (off + t) * hq, head_dim_, n_head_, n_kv_, attn_scale_, st_,
+-                   0, 0, false, nullptr, 0, score_floats_,
+-                   q8 ? Kvq8{S.k_codes, S.k_scales} : Kvq8{}, q8 ? Kvq8{S.v_codes, S.v_scales} : Kvq8{});
+-            ck(cudaStreamSynchronize(cs(st_)), "qsa token sync");
+         }
+     }
+ }
+diff --git a/engine/src/poly/qwen4.cu b/engine/src/poly/qwen4.cu
+index 1f53fc83a..81f5cd879 100644
+--- a/engine/src/poly/qwen4.cu
++++ b/engine/src/poly/qwen4.cu
+@@ -1823,6 +1823,62 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
+     q8_put(q8 + (size_t) t * (size_t) (d_inner >> 5), idx, y);
+ }
+ 
++// ---- --kv-resident QSA block gather (union of the selected granules, copied from pinned host RAM by the GPU) ----
++
++// Lists every granule (cell / idx_block) that any of `rows` tokens selects, once. table[g] = its slot, -1 if absent.
++__global__ void __launch_bounds__(256)
++q4_qsa_plan_kernel(const int32_t* __restrict__ ids, int sel_cap, const int32_t* __restrict__ counts, int idx_block,
++                   int32_t* __restrict__ table, int32_t* __restrict__ list, int32_t* __restrict__ list_count) {
++    const int cnt = counts[blockIdx.x];
++    const int32_t* row = ids + (size_t) blockIdx.x * (size_t) sel_cap;
++    for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < cnt; j += gridDim.y * blockDim.x) {
++        const int g = row[j] / idx_block;
++        if (atomicCAS(&table[g], -1, -2) == -1) {
++            const int s = atomicAdd(list_count, 1);
++            list[s] = g;
++            table[g] = s;
++        }
++    }
++}
++
++// Copies each listed granule's rows from host memory (UVA) into the staging area at slot * idx_block.
++__global__ void __launch_bounds__(256)
++q4_qsa_gather_kernel(QsaGatherSet set, const int32_t* __restrict__ list, const int32_t* __restrict__ list_count,
++                     int idx_block, int max_rows) {
++    const int s = blockIdx.x;
++    if (s >= *list_count) return;
++    const long long g = list[s];
++    const long long rows = min((long long) idx_block, (long long) max_rows - g * idx_block);
++    if (rows <= 0) return;
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        if (c >= set.n) break;
++        const size_t rb = set.c[c].row_bytes;
++        const uint4* src = (const uint4*) ((const char*) set.c[c].host + (size_t) g * idx_block * rb);
++        uint4* dst = (uint4*) ((char*) set.c[c].stage + (size_t) s * idx_block * rb);
++        const size_t n = (size_t) rows * rb / 16;
++        for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
++    }
++}
++
++// Builds one token's contiguous rows [0, count) from the staging area, in the order of its selected cells.
++__global__ void __launch_bounds__(64)
++q4_qsa_assemble_kernel(QsaGatherSet set, const int32_t* __restrict__ ids, const int32_t* __restrict__ count,
++                       const int32_t* __restrict__ table, int idx_block) {
++    const int j = blockIdx.x;
++    if (j >= *count) return;
++    const int cell = ids[j];
++    const size_t srow = (size_t) table[cell / idx_block] * (size_t) idx_block + (size_t) (cell % idx_block);
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        if (c >= set.n) break;
++        const size_t rb = set.c[c].row_bytes;
++        const uint4* src = (const uint4*) ((const char*) set.c[c].stage + srow * rb);
++        uint4* dst = (uint4*) ((char*) set.c[c].dst + (size_t) j * rb);
++        for (size_t i = threadIdx.x; i < rb / 16; i += blockDim.x) dst[i] = src[i];
++    }
++}
++
+ }  // namespace
+ 
+ // ---- Host Launch Wrappers ----
+@@ -3985,4 +4041,29 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
+     launched("q4_attend_nvfp4_batch");
+ }
+ 
++void q4_qsa_gather_plan(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int idx_block,
++                        int32_t* table, int table_n, int32_t* list, int32_t* list_count, void* stream) {
++    if (rows <= 0) return;
++    if (idx_block <= 0) throw std::invalid_argument("q4_qsa_gather_plan: idx_block");
++    if (cudaMemsetAsync(table, 0xFF, (size_t) table_n * sizeof(int32_t), cs(stream)) != cudaSuccess ||
++        cudaMemsetAsync(list_count, 0, sizeof(int32_t), cs(stream)) != cudaSuccess)
++        throw std::runtime_error("q4_qsa_gather_plan: clear failed");
++    q4_qsa_plan_kernel<<<dim3(rows, 8), 256, 0, cs(stream)>>>(sel_ids, sel_cap, sel_count, idx_block, table, list,
++                                                                list_count);
++    launched("q4_qsa_plan");
++}
++
++void q4_qsa_gather_copy(const QsaGatherSet& set, const int32_t* list, const int32_t* list_count, int idx_block,
++                        int max_rows, int grid_cap, void* stream) {
++    if (grid_cap <= 0) return;
++    q4_qsa_gather_kernel<<<grid_cap, 256, 0, cs(stream)>>>(set, list, list_count, idx_block, max_rows);
++    launched("q4_qsa_gather");
++}
++
++void q4_qsa_gather_assemble(const QsaGatherSet& set, const int32_t* sel_ids, const int32_t* sel_count,
++                            const int32_t* table, int idx_block, int sel_cap, void* stream) {
++    q4_qsa_assemble_kernel<<<sel_cap, 64, 0, cs(stream)>>>(set, sel_ids, sel_count, table, idx_block);
++    launched("q4_qsa_assemble");
++}
++
+ }  // namespace strata::poly
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index 704ffd237..bf6863995 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -404,12 +404,18 @@ private:
+     block_q4_0* q4_stage_k_ = nullptr;
+     block_q4_0* q4_stage_v_ = nullptr;
+     int q4_stage_srows_ = 0;
++    // --kv nvfp4 keeps upstream's host gather (the selection and each token's rows go through the host).
+     int32_t* h_sel_ids_ = nullptr;
+     int32_t* h_sel_count_ = nullptr;
+     void* h_qsa_k_ = nullptr;
+     void* h_qsa_v_ = nullptr;
+-    void* h_qsa_ks_ = nullptr;
+-    void* h_qsa_vs_ = nullptr;
++    // QSA block gather: the union of up to kGsGroup tokens' selected granules, copied from pinned RAM by a kernel.
++    static constexpr int kGsGroup = 16;
++    KvStage gs_stage_;
++    int32_t* gs_table_ = nullptr;
++    int32_t* gs_list_ = nullptr;
++    int32_t* gs_count_ = nullptr;
++    int gs_table_n_ = 0;
+ 
+     // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
+     std::unique_ptr<BasinKvPool> basinkv_;
+diff --git a/engine/src/poly/qwen4_kernels.hpp b/engine/src/poly/qwen4_kernels.hpp
+index 9b073e10f..5448a96e9 100644
+--- a/engine/src/poly/qwen4_kernels.hpp
++++ b/engine/src/poly/qwen4_kernels.hpp
+@@ -114,6 +114,33 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
+ /// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
+ void q4_qsa_attend_g8(bool on);
+ 
++/// --kv-resident QSA gather. One component = one cache array: `host` pinned host rows, `stage` the union staging area
++/// (slot * idx_block + r rows), `dst` where one token's contiguous rows go. row_bytes % 16 == 0.
++struct QsaGatherComp {
++    const void* host = nullptr;
++    void* stage = nullptr;
++    void* dst = nullptr;
++    size_t row_bytes = 0;
++};
++struct QsaGatherSet {
++    QsaGatherComp c[4];
++    int n = 0;
++};
++
++/// Clears table (table_n ints, -1 = absent) and list_count, then lists once every granule (cell / idx_block) that
++/// any of `rows` tokens selects: list[0..list_count), table[granule] = its slot.
++void q4_qsa_gather_plan(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int idx_block,
++                        int32_t* table, int table_n, int32_t* list, int32_t* list_count, void* stream);
++
++/// Copies the listed granules' rows from host memory into set.c[i].stage (no host synchronisation; grid_cap is an upper
++/// bound of the list's length).
++void q4_qsa_gather_copy(const QsaGatherSet& set, const int32_t* list, const int32_t* list_count, int idx_block,
++                        int max_rows, int grid_cap, void* stream);
++
++/// Writes one token's selected rows, in sel_ids order, from the staging area to set.c[i].dst rows [0, count).
++void q4_qsa_gather_assemble(const QsaGatherSet& set, const int32_t* sel_ids, const int32_t* sel_count,
++                            const int32_t* table, int idx_block, int sel_cap, void* stream);
++
+ // ---- 4. MTP (blk.40) Input Fusion ----
+ 
+ /// Builds eh_proj input [rows * hc, 2 * n_embd] from token embeddings e [rows, n_embd] and trunk residual

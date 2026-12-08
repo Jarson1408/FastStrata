@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+from jinja2 import nodes
+from jinja2.ext import Extension
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +37,16 @@ LOGGER = logging.getLogger(__name__)
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
+
+
+class GenerationExtension(Extension):
+    """`{% generation %}...{% endgeneration %}`: Hugging Face's tag that marks the assistant's own tokens (for a
+    training mask).  Qwen4's template wraps each assistant turn in it.  Rendering to text, the block is its body."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        return parser.parse_statements(["name:endgeneration"], drop_needle=True)
 
 
 class ChatTemplate:
@@ -47,7 +59,7 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", GenerationExtension])
         env.filters["tojson"] = tojson
         env.filters["from_json"] = json.loads           # DeepSeek V4's template reads a call's arguments with it
         env.globals["raise_exception"] = raise_exception
@@ -136,26 +148,97 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
-def effort_kwargs(value) -> dict:
-    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
+# Qwen4-35B-A3B's template takes xhigh, high (its default), low and off, and refuses anything else ("medium" raises).
+# A client's "high" is the model's own high there (not its xhigh, as above), "medium" falls to the nearest level the
+# model has above it (high: low would take the thinking away from a client that asked for a middle amount), and
+# "none" / "off" / "minimal" / "disabled" are thinking off, as for every family.
+QWEN4_EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+
+
+def effort_kwargs(value, qwen4: bool = False) -> dict:
+    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash.
+    `qwen4`: Qwen4-35B-A3B's levels (QWEN4_EFFORT)."""
     if value is None or value == "":
         return {}
     if value is False:
         return {"enable_thinking": False}
     key = str(value).strip().lower()
-    if key not in EFFORT:
+    table = QWEN4_EFFORT if qwen4 else EFFORT
+    if key not in table:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
-    level = EFFORT[key]
+    level = table[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
 
-def budget_effort(tokens) -> dict:
-    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high."""
+def budget_effort(tokens, qwen4: bool = False) -> dict:
+    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium (Qwen4: high), else
+    high (Qwen4: xhigh)."""
     try:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "xhigh"}
+    return {"reasoning_effort": "low" if n < 2048 else "high" if qwen4 and n < 8192 else "medium" if n < 8192 else "xhigh"}
+
+
+def qwen4_template_kwargs(kwargs: dict) -> dict:
+    """The template kwargs Qwen4's template takes without raising: `reasoning_effort` only as xhigh, high or low,
+    `enable_thinking` only as a bool, and the two never in conflict.  Thinking off (enable_thinking false, or an effort
+    of none / off / minimal) leaves only `enable_thinking: false`, which the template turns into its own "off";
+    otherwise a level is mapped by QWEN4_EFFORT and `enable_thinking` is left out (the template thinks).  Off wins over
+    a level (as on the chat path, where `enable_thinking: true` with `reasoning_effort: none` is none).  Other keys
+    (preserve_thinking, ...) pass through.  ValueError for a value that is no level or no bool (a 400).  The
+    caller's dict is not changed."""
+    out = dict(kwargs)
+    thinking, effort = out.pop("enable_thinking", None), out.pop("reasoning_effort", None)
+    if isinstance(thinking, str):
+        thinking = {"true": True, "false": False, "": None, "none": None}.get(thinking.strip().lower(), thinking)
+    if thinking is not None and not isinstance(thinking, bool):
+        raise ValueError(f"enable_thinking: true or false, not {thinking!r}")
+    off = thinking is False
+    if effort is False:
+        off = True
+    elif effort is not None and effort != "":
+        key = str(effort).strip().lower()
+        if key not in QWEN4_EFFORT:
+            raise ValueError(f"unknown reasoning effort {effort!r}: use none, low, medium or high")
+        if QWEN4_EFFORT[key] is None:
+            off = True
+        else:
+            out["reasoning_effort"] = QWEN4_EFFORT[key]
+    if off:
+        out.pop("reasoning_effort", None)
+        out["enable_thinking"] = False
+    return out
+
+
+def qwen4_prepare_messages(messages: list[dict]) -> list[dict]:
+    """The messages with every call's arguments as a dict: Qwen4's template reads `arguments` only as one (anything
+    else raises).  A JSON string is parsed, an empty one is {}, text that is no JSON object stays text under
+    "arguments" (tool_arguments, #510).  The caller's messages are not changed."""
+    out = []
+    for m in messages:
+        calls = m.get("tool_calls") if isinstance(m, dict) else None
+        if not isinstance(calls, list):
+            out.append(m)
+            continue
+        fixed, changed = [], False
+        for c in calls:
+            fn = c.get("function") if isinstance(c, dict) else None
+            if isinstance(fn, dict):
+                if not isinstance(fn.get("arguments"), dict):
+                    c, changed = {**c, "function": {**fn, "arguments": tool_arguments(fn.get("arguments"))}}, True
+            elif isinstance(c, dict) and not isinstance(c.get("arguments"), dict):
+                c, changed = {**c, "arguments": tool_arguments(c.get("arguments"))}, True
+            fixed.append(c)
+        out.append({**m, "tool_calls": fixed} if changed else m)
+    return out
+
+
+# The sampling the Qwen4-35B-A3B model card gives, by mode: thinking, and not thinking.  Below every other source of
+# sampling (the run config's `sampling`, the Chat settings, the request).
+FAMILY_SAMPLING = {"qwen4": {True: {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0},
+                             False: {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "presence_penalty": 1.5}}}
 
 
 def _has_image(content) -> bool:
@@ -540,8 +623,9 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `qwen4`: the levels of
+    Qwen4-35B-A3B (QWEN4_EFFORT)."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -573,13 +657,13 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
     # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
-    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
+    kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort"), qwen4))
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+            kwargs.update(effort_kwargs(v, qwen4))
     return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
 
 
@@ -612,11 +696,12 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True,
+                          qwen4: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders a request without "thinking" or a budget without thinking, whatever its effort (#278, the config's
-    "anthropic_thinking": "on_request")."""
+    "anthropic_thinking": "on_request").  `qwen4`: the levels of Qwen4-35B-A3B (QWEN4_EFFORT)."""
     messages = []
     system = req.get("system")
     if system:
@@ -677,9 +762,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
     elif effort:
-        kwargs.update(effort_kwargs(effort))
+        kwargs.update(effort_kwargs(effort, qwen4))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
-        kwargs.update(budget_effort(thinking["budget_tokens"]))
+        kwargs.update(budget_effort(thinking["budget_tokens"], qwen4))
     return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
 
 
@@ -1080,7 +1165,8 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, call_format: str = "function", opened: bool = False):
+                 recover: bool = False, call_format: str = "function", opened: bool = False,
+                 compact_think: bool = False):
         # GLM's <arg_key>/<arg_value> calls and Gemma's call:NAME{...} instead of <function=...>: such a call is
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
@@ -1100,7 +1186,8 @@ class OutputParser:
             else ("", THINK_END)
         # #537 tells a quoted </think> by the line break the end has after it.  GLM's and Gemma's answers follow
         # their end tag at once ('say "Paris."</think>Paris'), so there every end tag ends the reasoning
-        self.quotes_end = call_format == "function"
+        # Qwen4's template writes the end with no line break after it either (`<think>why</think>answer`)
+        self.quotes_end = call_format == "function" and not compact_think
         # the reply may still start with think_open.  Asked not to think, Gemma can still open with a thought
         # (an empty one, after a tool's answer): it is read either way
         self.opening = bool(self.think_open) and not opened

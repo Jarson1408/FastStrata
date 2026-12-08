@@ -98,10 +98,16 @@ DEEPSEEK3_SEQUENCE = (
     r"|\s+",
 )
 
-PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
+# `qwen4` (Qwen4-35B-A3B) is QWEN35_PATTERN too: llama.cpp mainline src/llama-vocab.cpp L2586-2588 sets
+# pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35 and ignore_merges = true for tokenizer.ggml.pre "qwen4"; the regex is the
+# one at L410 (the same as QWEN35_PATTERN above).  Every other name not listed here: QWEN35_PATTERN, as before.
+PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,
+                "qwen4": QWEN35_PATTERN,
                 "gemma4": GEMMA4_PATTERN}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE}
-IGNORE_MERGES = ("glm4", "glm5")
+# llama.cpp sets ignore_merges for glm4/glm5 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4) and for qwen4 (L2586-2588 of
+# mainline src/llama-vocab.cpp, the same QWEN35 split plus ignore_merges): a piece that is a token is that token.
+IGNORE_MERGES = ("glm4", "glm5", "qwen4")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 
@@ -448,6 +454,8 @@ def extract(gguf_path, out_dir) -> dict:
         "pre_pattern_source": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.raw
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM)"
                               if tk.pre_sequence
+                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges for qwen4)"
+                              if tk.pre == "qwen4"
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)" if tk.ignore_merges
                               else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
         "ignore_merges": tk.ignore_merges,

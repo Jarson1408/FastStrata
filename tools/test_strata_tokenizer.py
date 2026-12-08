@@ -95,5 +95,33 @@ class ByteCache(unittest.TestCase):
             self.assertEqual(list(pool.map(decode, texts)), texts)
 
 
+class Qwen4PreTokenizer(unittest.TestCase):
+    """`qwen4` (Qwen4-35B-A3B): the QWEN35 split with ignore_merges, as llama.cpp mainline gives it (L2586-2588)."""
+
+    @staticmethod
+    def whole_word_vocab(pre: str) -> ST.Tokenizer:
+        # "abc" is a token, but the merges reach "ab" and stop there: BPE gives ["ab", "c"].
+        base = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+        tokens = base + ["ab", "abc"]
+        merges = ["a b"]
+        return ST.Tokenizer(tokens, merges, pre=pre)
+
+    def test_a_whole_token_piece_is_one_id_only_with_qwen4(self):
+        ab, abc, c = 256, 257, ord("c")
+        self.assertEqual(self.whole_word_vocab("qwen4").encode("abc"), [abc])
+        self.assertEqual(self.whole_word_vocab("qwen35").encode("abc"), [ab, c])
+        self.assertTrue(self.whole_word_vocab("qwen4").ignore_merges)
+        self.assertFalse(self.whole_word_vocab("qwen35").ignore_merges)
+
+    def test_qwen4_uses_the_qwen35_split(self):
+        t4 = self.whole_word_vocab("qwen4")
+        t35 = self.whole_word_vocab("qwen35")
+        self.assertEqual(t4.pre_pattern, ST.QWEN35_PATTERN)
+        self.assertEqual(t35.pre_pattern, ST.QWEN35_PATTERN)
+        text = "Don't stop 12345 _j x\r\n\r\n  end!!  ́é  Zażółć"
+        self.assertEqual(t4._pieces(text), t35._pieces(text))
+        self.assertIn("́", "".join(t4._pieces(text)))
+
+
 if __name__ == "__main__":
     unittest.main()

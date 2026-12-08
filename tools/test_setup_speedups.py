@@ -146,7 +146,7 @@ class Presets(unittest.TestCase):
                        "APEX-I-COMPACT": ("Ornith-1.5-35B-A3B-APEX-MTP-I-Compact.gguf", 17.4, 22, True, True)}}
 
     def test_each_says_its_file_download_ram_and_whether_it_was_measured(self):
-        self.assertEqual(setup.FASTSTRATA_FAMILIES, tuple(self.WANT))
+        self.assertEqual(setup.FASTSTRATA_FAMILIES, tuple(self.WANT) + ("qwen4",))   # Qwen4: Qwen4Presets below
         for family, want in self.WANT.items():
             fam = setup.FAMILIES[family]
             self.assertTrue(fam["speedups"])
@@ -202,6 +202,140 @@ class Presets(unittest.TestCase):
         self.assertIn("FASTSTRATA KV-Q4", inspect.getsource(setup.poly_kv_plan))
         self.assertIn("--kv-q4", setup.POLY_SPEEDUP_FLAGS)
         self.assertIn("--kv-q4-keys", setup.POLY_SPEEDUP_FLAGS)
+
+
+# Qwen4-35B-A3B's machines: an 8 GB laptop with 48 GB and a 12 GB desktop with 64 GB (the 6 GB laptop and a 32 GB PC are
+# LAPTOP and dict(LAPTOP, ram=31.7))
+Q4_8GB = {"cards": [("NVIDIA GeForce RTX 4060 Laptop GPU", 8188, "89")], "ram": 47.7, "avx2": True,
+          "threads": (8, 16), "hybrid": None, "win": True}
+Q4_12GB = {"cards": [("NVIDIA GeForce RTX 3060", 12288, "86")], "ram": 63.7, "avx2": True, "threads": (6, 12),
+           "hybrid": None, "win": True}
+Q4_32GB = dict(LAPTOP, ram=31.7)
+Q4_LEFT_OUT = ("--attn-split", "--graph-experts", "--elastic-prefill", "--lend-staging", "--stage-next",
+               "--prompt-cache-message", "--conversation-disk", "--conversation-disk-mib", "--tail-skip")
+
+
+class Qwen4Presets(unittest.TestCase):
+    """Qwen4-35B-A3B UD-Q4_K_XL (WP13, WP18): two shards, the PLE table's RAM, and none of FastStrata's options for
+    strata-poly: it runs on upstream PolyStrata's engine with our patch (QWEN4-ENGINE), whose options
+    tools/test_setup_qwen4_engine.py checks.  Its speed and its 6 GB context were measured there."""
+    KEY = ("qwen4", "UD-Q4_K_XL")
+
+    def test_the_preset_entry(self):
+        fam = setup.FAMILIES["qwen4"]
+        d = fam["models"]["UD-Q4_K_XL"]
+        self.assertEqual(list(fam["models"]), ["UD-Q4_K_XL"])
+        self.assertIn("qwen4", setup.FASTSTRATA_FAMILIES)
+        self.assertEqual(setup.FASTSTRATA_FAMILIES[0], "qwen36")                       # the default stays Qwen3.6
+        self.assertEqual(fam["tag"] + "UD-Q4_K_XL", "qwen4-UD-Q4_K_XL")                # the data folder
+        self.assertEqual(f"strata-{(fam['tag'] + 'UD-Q4_K_XL').lower()}.json", "strata-qwen4-ud-q4_k_xl.json")
+        self.assertEqual(fam["name"], "qwen4-35b-a3b")
+        self.assertEqual(setup.model_shards(fam, "UD-Q4_K_XL"), 2)
+        names = [setup.model_file(fam, "UD-Q4_K_XL", i) for i in (1, 2)]
+        self.assertEqual(names, ["Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+                                 "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"])
+        self.assertEqual(list(fam["sha256"]), names)                                   # no image encoder
+        self.assertEqual([fam["sha256"][n][0] for n in names], [24719106144, 11520258240])
+        self.assertTrue(all(len(fam["sha256"][n][1]) == 64 for n in names))
+        self.assertAlmostEqual(sum(fam["sha256"][n][0] for n in names) / 1e9, d["download_gb"], delta=0.05)
+        url = d["hf"] + names[0]
+        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF/resolve/" + setup.HF_REVISIONS["unsloth/Qwen4-35B-A3B-GGUF"], url)
+        self.assertTrue(url.endswith("/UD-Q4_K_XL/" + names[0]))
+        self.assertIs(fam["vision"], False)
+        self.assertNotIn("tail_skip", fam)
+        self.assertIs(d["measured"], True)                   # on its own engine (FASTSTRATA QWEN4-ENGINE)
+        self.assertEqual(d["extra_ram_gb"], 11)
+        self.assertIn("measured on its own engine", setup.preset_note(d))
+        pr = setup.FASTSTRATA_PRESETS[self.KEY]
+        self.assertEqual((pr["tok_s_37k"], pr["on_6gb"]), (36.4, 147456))
+        self.assertEqual(setup.preset_label(*self.KEY), "Qwen4-35B-A3B Q4")
+        self.assertEqual(setup.GATEWAY_MODELS[self.KEY][0], "qwen4-35b-a3b")           # the gateway's id
+
+    def test_the_pack_step_needs_shard_one_alone(self):
+        """setup's tokenizer step (poly_install(): strata_tokenizer.py --gguf <shard 1>) reads the metadata, which only
+        the first shard holds; the second is the PLE table, one tensor.  Checked on the local copy where there is one
+        (QWEN4_GGUF_DIR, else D:/FastStrata-data/models/qwen4-UD-Q4_K_XL); read, never written."""
+        folder = Path(os.environ.get("QWEN4_GGUF_DIR", "D:/FastStrata-data/models/qwen4-UD-Q4_K_XL"))
+        fam = setup.FAMILIES["qwen4"]
+        one, two = (folder / setup.model_file(fam, "UD-Q4_K_XL", i) for i in (1, 2))
+        if not (one.is_file() and two.is_file()):
+            self.skipTest(f"no copy of Qwen4's two files in {folder}")
+        sys.path.insert(0, str(ROOT / "tools"))
+        from gguf_reader import GGUFFile
+        first, second = GGUFFile(one), GGUFFile(two)
+        self.assertEqual(first.metadata["general.architecture"], "qwen4exp")
+        self.assertEqual(first.metadata["tokenizer.ggml.pre"], "qwen4")
+        self.assertTrue(first.metadata.get("tokenizer.chat_template"))
+        self.assertTrue(len(first.metadata["tokenizer.ggml.tokens"]) > 200000)
+        self.assertIsNone(second.metadata.get("tokenizer.ggml.tokens"))
+        self.assertEqual([t.name for t in second.tensors], ["per_layer_token_embd.weight"])
+        setup.check_shards([one, two])                       # both whole by their own tensor directories
+        d = fam["models"]["UD-Q4_K_XL"]
+        self.assertIsNone(d.get("profile", fam.get("profile")))   # no expert profile shipped: the engine starts one
+
+    def test_the_gateway_gets_its_family_and_the_other_models_stay_qwen3(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfgs = []
+            for name, ctx in (("strata-qwen4-ud-q4_k_xl.json", 90112), ("strata-qwen36-ud-q4_k_m.json", 147456)):
+                p = Path(t) / name
+                p.write_text(json.dumps({"exe": "strata-poly.exe", "args": ["--max-context", str(ctx)]}), "utf-8")
+                cfgs.append(p)
+            q4, q36 = setup.gateway_models(cfgs)
+        self.assertEqual((q4["id"], q4["family"], q4["sampling"], q4["n_ctx"], q4["target"]),
+                         ("qwen4-35b-a3b", "qwen4", {}, 90112, "strata-qwen4-ud-q4_k_xl.json"))
+        self.assertEqual((q36["family"], q36["sampling"]), ("qwen3", setup.QWEN_SAMPLING))
+
+    def test_ram_is_the_experts_beside_the_card_and_the_table(self):
+        d = setup.FAMILIES["qwen4"]["models"]["UD-Q4_K_XL"]
+        q36 = setup.FAMILIES["qwen36"]["models"]["UD-Q4_K_M"]
+        self.assertGreaterEqual(setup.poly_ram_need(d, 6.0) - setup.poly_ram_need(q36, 6.0), 11)
+        sizes = setup.FAMILIES["qwen4"]["models"]
+        self.assertEqual(setup.poly_pick(sizes, 47.7, 8188 / 1024), "UD-Q4_K_XL")
+        self.assertIsNone(setup.poly_pick(sizes, 31.7, 8188 / 1024))      # a 32 GB PC: too small
+        self.assertIsNone(setup.poly_pick(sizes, 63.7, 6.0))              # 5.4 GB beside + 2, as for Qwen3.6 (4.7 + 2)
+
+    def test_the_machines(self):
+        """FASTSTRATA QWEN4-ENGINE: Qwen4 runs on upstream's engine, so poly_speedups() gives it none of ours on every
+        fake machine (its own options are qwen4_engine_items(): tools/test_setup_qwen4_engine.py), and its cache plan
+        is the one fixed setting: 8 bits, batches of 512, whatever the card."""
+        for name, machine, ctx in (("6 GB, 64 GB, 88K", LAPTOP, 90112), ("6 GB, 144K", LAPTOP, 147456),
+                                   ("8 GB, 48 GB, 144K", Q4_8GB, 147456), ("12 GB, 64 GB, 256K", Q4_12GB, 262144),
+                                   ("6 GB, 32 GB of RAM", Q4_32GB, 32768)):
+            with self.subTest(name):
+                got, notes, plan, model = rule(machine, ctx=ctx, family="qwen4")
+                self.assertEqual((model, plan), ("UD-Q4_K_XL", ("q8", 512, True)))
+                self.assertEqual(got, {}, name)
+                self.assertEqual(len(notes), 1, notes)
+                self.assertIn("none of FastStrata's options", notes[0])
+
+    def test_a_32_gb_pc_does_not_fit_and_none_of_ours_is_given_anywhere(self):
+        self.assertEqual(setup.faststrata_fit("qwen4", "UD-Q4_K_XL", Q4_32GB["ram"], 6.0), (0, ""))
+        for machine in (LAPTOP, Q4_8GB, Q4_12GB, Q4_32GB):
+            self.assertEqual(rule(machine, ctx=32768, family="qwen4")[0], {})
+
+    def test_an_amd_card_gets_none_of_ours_either(self):
+        """setup refuses Qwen4 on an AMD card before this (poly_choices())."""
+        got, notes, _plan, _m = rule(AMD, ctx=32768, family="qwen4")
+        self.assertEqual(got, {})
+        self.assertTrue(setup.FAMILIES["qwen4"]["cuda_only"])
+        self.assertNotIn("qwen4", setup.menu_families(True))
+        self.assertIn("qwen4", setup.menu_families(False))
+        self.assertIn("does not run on AMD cards yet", setup.poly_verdict(
+            setup.FAMILIES["qwen4"]["models"]["UD-Q4_K_XL"], 62.5, 24.0, True, True, True))
+
+    def test_two_cards_get_none_of_ours(self):
+        got, notes, _plan, _m = rule(TWO, ctx=32768, family="qwen4")
+        self.assertEqual(got, {})
+
+    def test_speedups_off_gives_nothing(self):
+        self.assertEqual(rule(LAPTOP, mode="off", ctx=32768, family="qwen4")[:2], ({}, []))
+
+    def test_the_other_presets_are_as_they_were(self):
+        """Qwen3.6 UD-Q4_K_M on the laptop: DAILY, as before (the daily config's options)."""
+        got, _notes, _plan, _m = rule(LAPTOP, model="UD-Q4_K_M", ctx=147456)
+        for flag in ("--attn-split", "--graph-experts", "--elastic-prefill", "--lend-staging", "--stage-next",
+                     "--prompt-cache-message", "--conversation-disk-mib", "--cpu-multi", "--kv-q8"):
+            self.assertIn(flag, got)
 
 
 class Rule(unittest.TestCase):

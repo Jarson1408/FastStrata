@@ -82,6 +82,9 @@ struct Options {
     int kv_q4 = 0;                ///< the attention caches' values in Q4_0 (an fp16 scale a 32 values), their keys in
                                   ///< Q4_0 (4: 9/32 of fp16's bytes) or Q8_0 (8: 13/32); 0: off.  Qwen3.5 / 3.6 only
                                   ///< (--kv-q4, --kv-q4-keys)
+    int kv_stream = 0;            ///< the attention caches keep this many of the newest positions in VRAM and the whole
+                                  ///< cache in pinned RAM; the older rows the attention selects are read from there
+                                  ///< (Qwen4's sparse attention only; >= 4096, a multiple of 4; 0: off) (--kv-stream)
     bool attn_split = false;      ///< a few tokens' attention as one pass over the caches on the tensor cores
                                   ///< (attend()'s split); Qwen3.5 / 3.6 only (--attn-split)
     bool graph_experts = false;   ///< a call of a few tokens: a layer's launches, its cached experts' too, as one
@@ -109,6 +112,17 @@ struct Options {
     std::string layer_split;      ///< the layers across the CUDA devices this process sees, in their order: "auto"
                                   ///< (by each card's free VRAM) or the first layer of each later card ("20,30");
                                   ///< empty, or one device: the current card alone
+    bool load_only = false;       ///< load the model, note where every tensor went (load_report()) and do nothing
+                                  ///< else (--load-only)
+};
+
+/// The options that only some architectures take: Engine::open() refuses the others' files.
+struct Capabilities {
+    bool kv_q8 = false;           ///< Options::kv_q8
+    bool kv_q4 = false;           ///< Options::kv_q4
+    bool attn_split = false;      ///< Options::attn_split
+    bool graph_experts = false;   ///< Options::graph_experts
+    bool kv_stream = false;       ///< Options::kv_stream
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -189,6 +203,11 @@ public:
     /// the other calls that touch the device.
     static std::unique_ptr<Engine> open(const Options& o);
     void load(const Options& o);
+    /// The options this architecture takes beyond what every one does.
+    virtual Capabilities capabilities() const { return {}; }
+    /// Options::load_only: what was loaded and where it went, as text: the architecture's shape, every tensor with
+    /// its type and shape and the place it went to, and the memory the load took.
+    std::string load_report() const;
 
     int n_vocab() const { return n_vocab_; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
@@ -317,6 +336,14 @@ protected:
     virtual void begin_pass() {}
     /// Throws when the draft block is not one the architecture runs.
     virtual void check_draft_block() {}
+    /// The model's output norm and matrix, to VRAM, when this engine has the last layer.  The engine's own: the
+    /// norm `output_norm.weight` and the matrix `output.weight` (the token table when the file has none).
+    virtual void load_output();
+    /// The architecture's shape as text, for load_report().
+    virtual std::string describe_geometry() const { return {}; }
+    /// Bytes of the model's files that the engine does not read in a run (a table it reads rows of on demand, and
+    /// never as a whole): they are left out of what must fit in the machine's RAM.
+    virtual uint64_t cold_bytes() const { return 0; }
     /// The weights of what guesses ahead, to VRAM.  The engine's own: the draft block's parts beside its layer.
     virtual void load_drafter();
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
@@ -415,6 +442,12 @@ protected:
     enum Want { kF32, kFloatMat, kAnyMat, kGuessMat };
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                float (*fix)(float) = nullptr);
+    /// Rows [row0, row0 + rows) of a matrix that is `n_in` wide, as upload() would load a matrix of those rows: one
+    /// file's tensor that the model fuses (a projection's rows after another's).  A quantized row is whole in
+    /// itself, so the slice is the file's bytes.  Not with kGuessMat.
+    Dev upload_part(const TensorInfo* t, const std::string& name, int64_t row0, int64_t rows, int64_t n_in, Want want);
+    /// Options::load_only: a line of load_report() for a tensor, or for a note.
+    void log_bound(const std::string& name, const std::string& shape, const std::string& where);
     const TensorInfo* tensor(int il, const char* name) const;
     const Shards& home(const TensorInfo& t) const;
     const MetaValue* meta_in(const Shards& g, const char* key) const;
@@ -486,7 +519,8 @@ protected:
     void* hmalloc(size_t bytes, const char* what);
     /// An attention cache for alloc_caches(): `bytes` for every `per` rows, with addresses for the whole context
     /// and VRAM for the rows the sequence has reached (cover()).
-    void* kv_alloc(size_t bytes, int per);
+    /// `rows` > 0 (--kv-stream): addresses and VRAM for that many rows at most, not for the whole context.
+    void* kv_alloc(size_t bytes, int per, int64_t rows = 0);
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
 
@@ -500,6 +534,7 @@ protected:
     struct Kv : Mapped {
         size_t bytes = 0;   ///< for every `per` rows
         int per = 1;
+        int64_t cap = 0;    ///< the most rows it has (a ring); 0: the context's
     };
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
@@ -634,6 +669,8 @@ protected:
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     std::vector<std::unique_ptr<uint8_t[]>> converted_;   ///< experts converted at load (mxfp4_to_q5_0), in RAM
     Dev out_norm_, output_;
+    std::vector<std::string> bound_;   ///< Options::load_only: a line for every tensor loaded
+    size_t vram_used_start_ = 0;       ///< Options::load_only: the card's VRAM in use (all programs') when load() began
     bool draft_ = false;
     bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
     Dev d_proj_, d_enorm_, d_hnorm_, d_head_;   ///< the draft block's input projection and norms, and its output norm

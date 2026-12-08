@@ -5,6 +5,38 @@ into its log; each release is tagged `v<version>`. The engine inside keeps the v
 (`CMakeLists.txt`), which is another number. Every measurement named here: [docs/RESULTS.md](docs/RESULTS.md) and
 [docs/OPTIMIZATION_LOG.md](docs/OPTIMIZATION_LOG.md).
 
+## v0.7.0 - 2026-12-07
+
+Qwen4-35B-A3B, as an experimental third model. Setup's menu offers it beside Qwen3.6 and Ornith 1.5 and never picks
+it by itself. It runs on its own engine, upstream PolyStrata's v0.2.20-poly.12, which has Qwen4's MTP block (it
+guesses the next tokens): setup downloads that engine's source at a pinned commit, checks its files' SHA-256, applies
+FastStrata's two patches and compiles it. The FastStrata Gateway is a new release that writes Qwen4's own chat format.
+The ready-made engine of this release is a new file,
+`strata-poly-windows-x64-e8874d8a6d32dcf6.zip` (RTX 20 to RTX 50, CUDA 13.0); for Qwen3.6 and Ornith it writes
+v0.6.0's tokens.
+
+- Qwen4-35B-A3B UD-Q4_K_XL (Unsloth's, a 36 GB download in two files): one NVIDIA card of 6 GB or more and about
+  40 GB of RAM; Visual Studio 2022's compiler and the CUDA toolkit build its engine, and setup offers to install them.
+  Not on AMD cards: setup refuses Qwen4 there. On the 6 GB test laptop, with a 524K context and sampled as the Gateway
+  samples with thinking on, it wrote 37.6 tok/s on average: 35.2 after a short question, 40.4 after 3,864 tokens of
+  code, 37.1 after a 37K document, which it read in 43 s. Qwen3.6 writes 72, 67 and 49 tok/s after 2K, 37K and 139K
+  there; which one codes better was not measured. The README's Qwen4 section has every number.
+- FastStrata's patches to upstream's engine (steps 21, 22 and 24 of docs/OPTIMIZATION_LOG.md). Past 65,536 positions
+  only the newest 64K of the attention cache stay on the card and the card fetches the parts in RAM it reads: without
+  the patch upstream's engine read 147K in 801 s, with it 358 s. And `--conversation-disk`, which setup writes for Qwen4
+  on Qwen3.6's rule: after an engine restart the next turn of a 70K conversation started after 13.8 s where 124.9.
+- Setup gives Qwen4 a 147,456-token context on a 6 GB card. Up to 524,288 by hand (`--max-context 524288` in
+  `strata-qwen4-ud-q4_k_xl.json`): the test laptop held half a million tokens and wrote 24.2 tok/s after 524K, which it
+  read in 35 minutes.
+- The FastStrata Gateway, release `fddb318` (v8.2.0): the family `qwen4` with Qwen4's chat format and sampling,
+  FastStrata as an engine module of its own, the desktop app and OpenCode's config for the installed models. Setup
+  puts it in place for a new install; an install that has the gateway gets it with `START-HERE.bat --gateway on`
+  (`./setup.sh --gateway on`), which keeps its settings.
+- The server: Qwen4's chat template, reasoning efforts and sampling, and its tokenizer (`qwen4` pre-tokenizer).
+  `/completion` takes pictures as llama.cpp does (`multimodal_data` beside one `<__media__>` each in the prompt) where
+  the run config has a `vision` encoder, and says so in `/health` (`completion_media`).
+- Not measured: Qwen4 on other cards, on Linux, a task benchmark.
+
 ## v0.6.0 - 2026-10-27
 
 A long conversation comes back after the model was stopped. The FastStrata Gateway stops the model when its app

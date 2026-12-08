@@ -1,7 +1,7 @@
 <h1 align="center">FastStrata</h1>
 
 <p align="center"><b>Model 35B typu mixture-of-experts do programowania w OpenCode na komputerze do gier z małą kartą graficzną</b><br>
-Qwen3.6-35B-A3B i Ornith 1.5 · własna bramka dla OpenCode · Windows i Linux · NVIDIA · MIT</p>
+Qwen3.6-35B-A3B, Ornith 1.5 i Qwen4-35B-A3B (eksperymentalnie) · własna bramka dla OpenCode · Windows i Linux · NVIDIA · MIT</p>
 
 <p align="center">
 <a href="https://github.com/Jarson1408/FastStrata/actions/workflows/setup-tests.yml"><img src="https://github.com/Jarson1408/FastStrata/actions/workflows/setup-tests.yml/badge.svg" alt="testy setupu"></a>
@@ -194,6 +194,56 @@ dwóch przebiegów (139K: z jednego):
 
 Co dała każda zmiana, każdy preset w całości, czasy czytania promptu i ile mniejsze pliki kosztują odpowiedzi:
 [docs/RESULTS.pl.md](docs/RESULTS.pl.md).
+
+### Qwen4-35B-A3B (eksperymentalnie)
+
+Qwen4-35B-A3B działa na własnym silniku: silniku projektu PolyStrata, który ma blok MTP Qwen4 (zgaduje kolejne
+tokeny), z łatką FastStrata na długi kontekst. Setup pobiera źródła tego silnika z przypiętego commita, sprawdza ich
+SHA-256, nakłada łatkę i go kompiluje (kompilator Visual Studio 2022 i CUDA toolkit, które setup proponuje
+zainstalować). Menu setupu oferuje Qwen4, ale nigdy nie wybiera go samo. Potrzebuje jednej karty NVIDIA od 6 GB, 36 GB
+do pobrania (dwa pliki) i około 40 GB RAM.
+
+Pisanie na laptopie testowym z kontekstem 147K, który setup daje karcie 6 GB, 5.12.2026, ówczesny silnik PolyStrata
+(poly.10), odpowiedzi zachłanne, 256 tokenów, po dwa przebiegi:
+
+| Po | Pisanie | Prompt przeczytany w |
+| --- | ---: | ---: |
+| 2K | 43,0; 42,7 tok/s | 4,9 s |
+| 37K | 37,8; 37,9 tok/s | 52 s |
+| 65K | 36,7; 37,7 tok/s | 93 s |
+| 147K | 32,6; 33,2 tok/s | 358 s |
+
+- **Silnik PolyStrata poly.12, tutaj o 26% szybszy.** Od 7.12.2026 setup buduje silnik PolyStrata z 6.12.2026, który
+  usuwa spowolnienie pisania na Windows i trzyma więcej ekspertów na karcie. Z konfiguracją 524K, próbkując jak Bramka,
+  z włączonym myśleniem, pisał średnio 37,6 tok/s, gdzie silnik poly.10 pisał 29,7: 35,2 zamiast 26,1 po krótkim
+  pytaniu, 40,4 zamiast 34,2 po 3864 tokenach kodu, 37,1 zamiast 28,9 po dokumencie 37K, który przeczytał w 43 s
+  zamiast 55. Ze wszystkimi ekspertami na CPU napisał po dokumencie 37K te same 128 tokenów co silnik poly.10.
+  Konfiguracji 147K z setupu nie mierzono ponownie.
+- **Długi kontekst.** Powyżej 65 536 pozycji na karcie zostaje tylko najnowsze 64K; reszta pamięci uwagi leży w RAM, a
+  karta pobiera z niej to, co czyta. Bez łatki FastStrata silnik PolyStrata czytał 147K przez 801 s i pisał po nim 24
+  do 29 tok/s.
+- **Do 524K ręcznie.** Z `--max-context 524288` w konfiguracji (setup zapisuje 147 456) ten sam laptop zmieścił pół
+  miliona tokenów, z pamięcią karty w jej budżecie i 4,7 GB wolnego RAM: pisanie 31,0 i 38,1 tok/s po 2K, 35,0 i 35,3
+  po 37K, 35,8 i 36,0 po 65K, 31,4 i 31,7 po 147K, 27,7 po 262K (przeczytane w 806 s) i 24,2 po 524K (przeczytane w
+  2114 s, 35 minut). Do 147K to 3 do 8% wolniej niż ze 147 456 (2K do 28%): pamięć dłuższego kontekstu zostawia
+  mniej ekspertów na karcie. Przez FastStrata Gateway z włączonym myśleniem: 35,3 tok/s po dokumencie 37K (pierwszy
+  token po 52 s), 32,2 w następnej turze (pierwszy token po 2,2 s).
+- **Po restarcie silnika.** Bramka kończy silnik przy każdej zmianie modelu i przy zamknięciu, a długa rozmowa była
+  potem czytana od pierwszego tokenu. Setup daje teraz silnikowi Qwen4 `--conversation-disk` tak jak silnikowi Qwen3.6,
+  więc przeczytane rozmowy wracają z dysku: na laptopie testowym z konfiguracją 524K następna tura (3000 tokenów)
+  rozmowy 40K po restarcie zaczęła się po 14,5 s zamiast 62,6, rozmowy 70K po 13,8 s zamiast 124,9 (8,5 s przy 40K
+  bez restartu). Przez Bramkę następna tura rozmowy 37K zaczęła się po 24,1 s po przełączeniu na Qwen3.6 i z powrotem
+  (z przełączeniem) i po 5,1 s po restarcie Bramki, a pierwsze czytanie tej rozmowy trwało 55,5 s. Rozmowa 40K zajmuje
+  na dysku 1,0 GiB, cały kontekst 147K z setupu 2,8 GiB.
+- **Dokładnie.** Na trzech długich promptach najbardziej prawdopodobny token różnił się od tego z llama.cpp na tym
+  samym pliku w 2,8% kroków, tak jak w silniku PolyStrata z całą pamięcią na karcie (2,9%). Szybszy `--basinkv` z
+  PolyStrata różnił się w 8,6%.
+- **Wolniej niż Qwen3.6 tutaj:** Qwen3.6 pisze 72, 67 i 49 tok/s po 2K, 37K i 139K. Który lepiej programuje, nie
+  mierzono.
+- Nie mierzono: innych kart, Linuksa, samego pobrania silnika z GitHuba (sumę jego plików sprawdza `git archive`
+  przypiętego commita), benchmarku zadań. Nie na kartach AMD: setup tam Qwen4 odmawia.
+
+Jak mierzono: [krok 21](docs/OPTIMIZATION_LOG.md).
 
 ## Używanie
 

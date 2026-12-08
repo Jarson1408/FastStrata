@@ -250,6 +250,110 @@ class EngineErrorInTheStream(Endpoints):
         self.assertIn("illegal memory access", json.loads(raw)["error"]["message"])
 
 
+class AskedEngine(CountingEngine):
+    """Keeps what the server gave the engine: the prompt's ids, the sampling keys and the embeddings file."""
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.asked = (list(ids), dict(sampling or {}), embeddings)
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+
+class FakeVision:
+    """The image encoder's interface as the server uses it: each picture is ROWS rows in a file of its own."""
+    ROWS = 3
+
+    def __init__(self, d):
+        self.dir = Path(d)
+        self.sources = []
+
+    def encode(self, source):
+        self.sources.append(source)
+        out = self.dir / f"{len(self.sources):016x}.sve"
+        out.write_bytes(b"rows")
+        return out, self.ROWS
+
+
+class Pictures(Endpoints):
+    """The Gateway's pictures on /completion, as llama.cpp takes them: `multimodal_data` beside one <__media__> each,
+    and `completion_media: true` in /health so the Gateway sends them."""
+    engine_class = AskedEngine
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tok = ByteTokenizer()
+        self.engine = self.engine_class(self.tok, ANSWER, max_context=CTX)
+        self.vision = FakeVision(self.tmp.name)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=self.vision)
+        self.httpd = serve(self.svc, port=0)
+        self.port = self.httpd.server_address[1]
+
+    def tearDown(self):
+        super().tearDown()
+        self.tmp.cleanup()
+
+    def health(self, port):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            c.request("GET", "/health")
+            return json.loads(c.getresponse().read())
+        finally:
+            c.close()
+
+    def special(self, s):
+        return self.tok.encode(s, parse_special=True)
+
+    def test_health_says_it(self):
+        self.assertIs(self.health(self.port)["completion_media"], True)
+
+    def test_a_picture_becomes_its_rows_between_the_vision_marks(self):
+        prompt = "<|im_start|>user\nlook:\n<__media__>\nwhat is it?<|im_end|>\n<|im_start|>assistant\n"
+        code, raw, _ = self.post("/completion", {"prompt": prompt, "n_predict": 50, "multimodal_data": ["aGk="]})
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(json.loads(raw)["content"], ANSWER)
+        ids, sampling, embeddings = self.engine.asked
+        start, pad, end = (self.special(s)[0] for s in ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>"))
+        head, tail = prompt.split("<__media__>")
+        self.assertEqual(ids, self.special(head) + [start] + [pad] * FakeVision.ROWS + [end] + self.special(tail))
+        self.assertEqual(self.vision.sources, ["data:;base64,aGk="])
+        self.assertEqual(sampling.get("image_pad"), pad)
+        self.assertIsNotNone(embeddings)
+        self.assertFalse(Path(embeddings).exists())            # run() deleted the request's file
+
+    def test_two_pictures_in_order(self):
+        prompt = "a\n<__media__>\nb\n<__media__>\nc"
+        code, raw, _ = self.post("/completion", {"prompt": prompt, "n_predict": 20,
+                                                 "multimodal_data": ["data:image/png;base64,QQ==", "Qg=="]})
+        self.assertEqual(code, 200, raw)
+        self.assertEqual(self.vision.sources, ["data:image/png;base64,QQ==", "data:;base64,Qg=="])
+        pad = self.special("<|image_pad|>")[0]
+        self.assertEqual(self.engine.asked[0].count(pad), 2 * FakeVision.ROWS)
+
+    def test_markers_and_pictures_must_agree(self):
+        for prompt, media in (("<__media__> <__media__>", ["QQ=="]), ("no marker", ["QQ=="]), ("<__media__>", [1])):
+            code, raw, _ = self.post("/completion", {"prompt": prompt, "n_predict": 20, "multimodal_data": media})
+            self.assertEqual(code, 400, (prompt, media))
+        self.assertEqual(self.engine.calls, 0)
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [])          # nothing encoded, no file left
+
+    def test_without_the_encoder_pictures_are_refused_and_health_says_nothing(self):
+        httpd = serve(Service(CountingEngine(self.tok, ANSWER, max_context=CTX), self.tok,
+                              ChatTemplate(ROOT / "serve/chat_template.jinja")), port=0)
+        try:
+            port = httpd.server_address[1]
+            self.assertNotIn("completion_media", self.health(port))
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            c.request("POST", "/completion", body=json.dumps({"prompt": "<__media__>", "n_predict": 5,
+                                                              "multimodal_data": ["QQ=="]}).encode(),
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 400)
+            self.assertIn("vision encoder", json.loads(r.read())["error"]["message"])
+            c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 @unittest.skipUnless((ROOT / "tools/apply_gateway_endpoints.py").is_file()
                      and (ROOT / "patches/gateway_completion_endpoints.patch").is_file(),
                      "the tool and the patch are the working repository's (the public tree has neither)")

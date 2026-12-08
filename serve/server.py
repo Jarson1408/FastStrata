@@ -58,9 +58,10 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
-                            forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals,
-                            openai_to_messages, tool_choice_of, unmark_think_literals)
+from serve.frontend import (FAMILY_SAMPLING, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
+                            anthropic_to_messages, forced_call, gemma_model_turn, images_of, literal_tags,
+                            mark_think_literals, openai_to_messages, qwen4_prepare_messages,
+                            qwen4_template_kwargs, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
@@ -162,6 +163,9 @@ ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thin
 # and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+# Qwen4 (its template writes `<think>reasoning</think>answer`: no line break on either side of the end tag)
+REASONING_CLOSE_COMPACT = "</think>"
+REASONING_WRAP_UP_COMPACT = "\n\nI have thought about this long enough; time to give my answer.</think>"
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
 # low-effort instruction in place of the xhigh one.  Both off by default.
@@ -3166,6 +3170,10 @@ class Service:
         pre = getattr(tokenizer, "pre", "")
         self.call_format = "glm" if pre in ("glm4", "glm5") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "function"
+        # Qwen4-35B-A3B (its GGUF's pre-tokenizer is "qwen4"; the GGUF architecture "qwen4exp" is Flash-Next's name
+        # too): its template's own levels, its compact empty thinking block and its model card's sampling
+        self.qwen4 = pre == "qwen4"
+        self.default_efforts = ("high",) if self.qwen4 else ("xhigh", "high")   # the levels the template's top is written for
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in TURN_OPENERS[self.call_format]) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
@@ -4009,13 +4017,14 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if not messages:                               # Qwen's template says so; Gemma 4's and GLM's render a prompt
             raise ValueError("No messages provided.")
+        messages, kwargs = self.template_input(messages, kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         # said either way: Gemma's template thinks only when told to, the others unless told not to
         kwargs = {**self.template_tokens, **kwargs, "enable_thinking": not off}
         if self.call_format in ("gemma", "dsml") and tools:   # their templates read a tool as OpenAI sends it
             tools = [{"type": "function", "function": t} for t in tools]
-        if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+        if not self.effort_end or (not off and effort in (None, "", *self.default_efforts)):
             prompt = self.template.render(messages, tools=tools, **kwargs)
             if self.call_format == "gemma":
                 return gemma_model_turn(prompt, not off)
@@ -4028,8 +4037,24 @@ class Service:
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
             return full
-        tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
+        # Qwen4's template says its level in one plain sentence (and writes its own compact empty thinking block)
+        tail = "" if off else EFFORT_TURN.format(f"Reasoning effort is set to {effort}." if self.qwen4
+                                                 else EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
+
+    def template_input(self, messages, kwargs):
+        """(messages, kwargs) as the family's template takes them.  Qwen4's template refuses a level it does not know
+        (medium), a thinking switch that contradicts the level, and a call's arguments that are not a dict: the
+        kwargs are normalised (frontend.qwen4_template_kwargs, a ValueError is the client's 400) and the arguments
+        made dicts.  Every other family's go through as they are."""
+        if not self.qwen4:
+            return messages, kwargs
+        return qwen4_prepare_messages(messages), qwen4_template_kwargs(kwargs)
+
+    def family_sampling(self, thinking: bool) -> dict:
+        """The sampling defaults of the model's family for the mode (thinking or not), the lowest of every source of
+        sampling: Qwen4's model card values; {} for the other families."""
+        return dict(FAMILY_SAMPLING["qwen4"][bool(thinking)]) if self.qwen4 else {}
 
     def encode_prompt(self, messages, tools, kwargs) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
@@ -4095,6 +4120,7 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        messages, kwargs = self.template_input(messages, kwargs)      # (Qwen4: a level the template takes, thinking agreed)
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
@@ -4229,10 +4255,11 @@ class Service:
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
-            effort = kwargs.get("reasoning_effort")
-            off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
-            kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+            marked, kwargs_ = self.template_input(marked, kwargs)
+            effort = kwargs_.get("reasoning_effort")
+            off = kwargs_.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
+            kw = ({k: v for k, v in kwargs_.items() if k not in ("reasoning_effort", "enable_thinking")}
+                  if self.effort_end and (off or effort not in (None, "", *self.default_efforts)) else dict(kwargs_))
             kw["add_generation_prompt"] = False
             text = self.template.render(marked, tools=marked_tools, **kw)
             cut = text.find(self.PREFIX_END)
@@ -4329,7 +4356,8 @@ class Service:
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
-        defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
+        # the family's (Qwen4: its model card's, by mode), then the config's, then the Chat settings shared with apps
+        defaults = {**self.family_sampling(thinking), **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -4345,7 +4373,7 @@ class Service:
                 budget = max(1, max_new - reserve)
         opened = bool(self.think_open_ids) and ids[-len(self.think_open_ids):] == self.think_open_ids
         parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
-                              call_format=self.call_format, opened=opened)
+                              call_format=self.call_format, opened=opened, compact_think=self.qwen4)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -4629,7 +4657,8 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(REASONING_CLOSE_COMPACT if self.qwen4 else REASONING_CLOSE,
+                                                    parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -4653,7 +4682,9 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = (REASONING_WRAP_UP_COMPACT if self.qwen4 else REASONING_WRAP_UP) + (force or "")
+                        elif self.qwen4:                # no blank line between the end of the thinking and a call
+                            text = force
                         else:
                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
@@ -5604,7 +5635,8 @@ def make_handler(svc: Service):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
                                  "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                                 "loaded": svc.loaded(), "service": "strata",
+                                 **({"completion_media": True} if svc.vision is not None else {})})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -5894,7 +5926,7 @@ def make_handler(svc: Service):
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
-            defaults = {**svc.sampling_defaults, **svc.shared}
+            defaults = {**svc.family_sampling(True), **svc.sampling_defaults, **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
@@ -6137,7 +6169,7 @@ def make_handler(svc: Service):
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, svc.qwen4)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
@@ -6208,18 +6240,60 @@ def make_handler(svc: Service):
             ids = svc.tok.encode(content, parse_special=True)
             self._json(200, {"tokens": ids})
 
+        def _completion_images(self, prompt, media, cancel):
+            """The Gateway's pictures, in llama.cpp's form: `multimodal_data` (base64 images, in order) beside a prompt
+            with one <__media__> for each.  Each marker becomes the picture's tokens as the chat path writes them
+            (<|vision_start|>, one <|image_pad|> a row, <|vision_end|>; Gemma's marks for Gemma), the text between
+            them is read on its own, and the rows go to the engine in one file (GENI), as the chat path sends them."""
+            if not isinstance(media, list) or not all(isinstance(m, str) for m in media):
+                raise ValueError("multimodal_data must be a list of base64 images")
+            if svc.vision is None:
+                raise ValueError("this server was started without the vision encoder, so it cannot read images")
+            texts = prompt.split("<__media__>")
+            if len(texts) != len(media) + 1:
+                raise ValueError(f"the prompt has {len(texts) - 1} <__media__> markers for {len(media)} images")
+            mark, before, around = svc.image_marks
+
+            def one(text):
+                return svc.tok.encode(text, parse_special=True)[0]
+
+            pad = one(mark)
+            begin, end = ([one(before)], [one("<|vision_end|>")]) if before else \
+                ([one(around[0])], [one(around[1])]) if around else ([], [])
+            sources = [m if m.startswith("data:") else "data:;base64," + m for m in media]
+            svc.warm_stop.set()
+            with svc._turn(cancel):                      # the encoder runs in the requests' turn, as in prepare()
+                svc._vision_up()
+                try:
+                    encoded = (svc.vision.encode_all(sources, cancel) if hasattr(svc.vision, "encode_all")
+                               else [svc.vision.encode(s) for s in sources])
+                finally:
+                    svc.last_image_at = time.time()
+            ids = svc.tok.encode(texts[0], parse_special=True)
+            for (_, rows), text in zip(encoded, texts[1:]):
+                ids += begin + [pad] * rows + end + svc.tok.encode(text, parse_special=True)
+            # run() sends the file and deletes it; the handler's drop_embeddings() does if the request ends before
+            svc.embeddings.path = combined_embeddings_path(svc.vision.dir,
+                                                           sum(Path(p).stat().st_size for p, _ in encoded))
+            svc.embeddings.pad = pad
+            svc.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
+            write_temporary(svc.embeddings.path, [p for p, _ in encoded])
+            return ids
+
         def _completion(self, req):
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             prompt = req.get("prompt", "")
             svc.load()
+            cancel = threading.Event()
             if isinstance(prompt, list):
                 if prompt and isinstance(prompt[0], int):
                     ids = prompt
                 else:
                     ids = svc.tok.encode("".join(str(p) for p in prompt), parse_special=True)
             elif isinstance(prompt, str):
-                ids = svc.tok.encode(prompt, parse_special=True)
+                ids = (self._completion_images(prompt, req["multimodal_data"], cancel) if req.get("multimodal_data")
+                       else svc.tok.encode(prompt, parse_special=True))
             else:
                 raise ValueError("prompt must be a string or list")
             ctx = svc.engine.max_context
@@ -6238,7 +6312,6 @@ def make_handler(svc: Service):
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
             stop_strings(req)
             check_request_sampling(req)
-            cancel = threading.Event()
             self._watch_client(cancel)
             stream = bool(req.get("stream"))
             items = self._capture(svc.run(ids, False, None, max_new, req, cancel), "completion")   # monitor: _capture
@@ -6422,7 +6495,7 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
-            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()}, svc.qwen4)
             try:
                 self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
             except ValueError as e:
@@ -6482,7 +6555,7 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, svc.qwen4)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw))})
@@ -6490,7 +6563,7 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, svc.qwen4)
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
@@ -7130,9 +7203,16 @@ def check_request_sampling(req) -> None:
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
 
 
-def default_model_name(cfg: dict) -> str:
-    """The config's "model_name", else its family's name ("arch": qwen4exp, qwen35moe), else Flash-Next's."""
-    return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
+# ... and per pre-tokenizer, which wins over the architecture where the two share a name: Qwen4-35B-A3B's GGUF says
+# "qwen4exp", as Flash-Next's config does
+PRE_MODEL_NAMES = {"qwen4": "qwen4-35b-a3b"}
+
+
+def default_model_name(cfg: dict, pre: str = "") -> str:
+    """The config's "model_name", else the name of its tokenizer's pre-tokenizer (`pre`: qwen4), else its family's
+    ("arch": qwen4exp, qwen35moe), else Flash-Next's."""
+    return cfg.get("model_name") or PRE_MODEL_NAMES.get(pre) or \
+        FAMILY_MODEL_NAMES.get(cfg.get("arch") or "qwen4exp", "qwen3.8-flash-next")
 
 
 def main() -> int:
@@ -7211,7 +7291,7 @@ def main() -> int:
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
-                  model_name=default_model_name(cfg), vision=vision,
+                  model_name=default_model_name(cfg, getattr(tok, "pre", "")), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default

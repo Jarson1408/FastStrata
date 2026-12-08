@@ -81,12 +81,16 @@ card, CPU and RAM take them, and prints each one with what it gave:
 | `--prompt-batch 512` | prompt batches of 512 tokens where the engine takes 1,024: 0.7 GB more VRAM for the context | the 144K context (with `--kv-q8`) | as `--kv-q8`, where 8 bits alone do not make the context fit |
 | `--kv-q4`, then `--kv-q4-keys q4` | the attention cache's values in 4 bits and its keys in 8 (8.9 KB a token), then the keys in 4 bits too (6.2 KB); lossy, more than `--kv-q8` ([below](#--kv-q4-the-context-cache-in-4-bits-for-a-card-too-small-for-the-context)) | 184K and 256K on the 6 GB card, where `--kv-q8` holds 144K | NVIDIA, only where even `--kv-q8` with batches of 512 does not fit the context asked for, by setup's estimate. Setup says what it costs and asks (`--yes` takes it) |
 | `--conversation-cache-mib 12288`, `--conversation-cache-slots 8` | 12 GiB for 8 parked conversations where 8 GiB for 4 | not measured for speed (step 2) | a PC with 24 GB of RAM more than setup estimates the preset wants (the laptop: 60 against 29) |
-| `--conversation-disk <the data folder>\conversations`, `--conversation-disk-mib 4096` | the parked conversations on disk too, up to 4 GiB, so that an engine restart does not read them again ([below](#--conversation-disk-parked-conversations-kept-through-an-engine-restart)) | the next turn of a 40K / 70K conversation after a restart 5.5 / 7.2 s where 40.0 / 83.0 (step 17) | NVIDIA, with the conversation cache on, where the data folder's disk has 20 GB free (4 GiB of files and the 10 GiB the engine keeps free beside them) |
+| `--conversation-disk <the data folder>\conversations`, `--conversation-disk-mib 4096` | the parked conversations on disk too, up to 4 GiB, so that an engine restart does not read them again ([below](#--conversation-disk-parked-conversations-kept-through-an-engine-restart)) | the next turn of a 40K / 70K conversation after a restart 5.5 / 7.2 s where 40.0 / 83.0 (step 17); Qwen4 14.5 / 13.8 s where 62.6 / 124.9 (step 22) | NVIDIA, with the conversation cache on, where the data folder's disk has 20 GB free (4 GiB of files and the 10 GiB the engine keeps free beside them) |
 
 - **AMD cards** get `--threads`, `--suffix-drafts`, `--cpu-multi` and the conversation cache: the others are CUDA
   code that was neither built nor run for HIP.
 - **Ornith 1.5** gets them all; step 10 measured them with it. It gets no `--tail-skip`: what that costs its answers
   was not measured. The models FastStrata does not support get none of these options.
+- **Qwen4-35B-A3B** (experimental) runs on upstream PolyStrata's engine with FastStrata's patches (README, Qwen4), which
+  has none of the options above but the conversation cache and `--conversation-disk` (step 22). Setup gives it its
+  own: `--kv q8_0`, `--prompt-batch 512`, `--kv-resident 65536` past a 64K context (step 21), and with speedups on
+  `--threads`, the conversation cache's slots and `--conversation-disk` on the rule of the table above.
 - **What setup never turns on:** what changes the answers to buy speed. `--tail-skip 6` stays as setup wrote it for
   Qwen3.6 before, and `--weight-cut` and `--defer-experts` stay off (step 6: `--defer-experts 5` was 5% faster and
   changed tokens the reference answers were sure of; `--weight-cut` was slower than the tail skip at the same cost).
@@ -618,3 +622,23 @@ option, and setup leaves the option out of a config for such an engine and says 
 again, 36,710 of its tokens taken from the disk. Every number: [OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md), step 17.
 Not tested: a PC restart, a hard disk, other cards, Linux, Ornith 1.5, AMD (HIP), the Gateway itself in front of the
 server.
+
+**Qwen4.** Qwen4's engine (upstream PolyStrata's, README, Qwen4) has it too, from FastStrata's second patch
+(`patches/qwen4_engine_conv_disk.patch`, step 22): the same files, key, limits and options. A Qwen4 conversation
+takes 17.2 MiB a 1,000 tokens (its 8-bit cache and the indexer's keys) and up to six states of 63 MiB: 1,050 MiB at
+40K, about 2.8 GiB at the 147,456 context setup writes, so 4 GiB hold that and a shorter one. A whole 524K
+conversation (a context set by hand) takes 9.0 GiB, and it is kept only where both `--conversation-disk-mib` and
+`--conversation-cache-mib` have room for it: what the engine holds after an answer counts in the cache, so an 8 GiB
+cache holds about 460K tokens of one (computed from these sizes, not run; past it the log says "no room to hold").
+On the test laptop with the daily 524K config the next turn (3,000 tokens) of a 40K conversation after a restart
+started after 14.5 s where 62.6, of a 70K one after 13.8 s where 124.9; without a restart 8.5 and 12.8 s. With MTP off
+(`--no-draft`) the tokens after a restart are those without one; with MTP on, as Qwen4 runs, upstream's engine writes
+other tokens on each path to the same prompt (two turns in one engine, a restart, the prompt read whole), the restart's
+among them. With the 524K context the engine had 1 to 3 GB of the laptop's RAM free, and the background writes took
+1.8 to 28 s for 1.0 to 1.5 GiB; an engine ended before they are done leaves the last whole set. Setup writes it for
+Qwen4 on the rule of Qwen3.6, where the engine it built has it (`poly_engine_flags()`): an engine built before, from
+the first patch alone, does not get it, and setup says so. Through the FastStrata Gateway (thinking on, its sampling)
+a 37K conversation came back from the disk after a swap to Qwen3.6 and back, its next turn's first token after 24.1 s
+(the swap back included), and after the Gateway's own restart, after 5.1 s; its first read took 55.5 s. Every number:
+[OPTIMIZATION_LOG.md](OPTIMIZATION_LOG.md), step 22. Not tested for Qwen4: setup's 147K context, an engine ended
+while it writes, other cards, Linux.

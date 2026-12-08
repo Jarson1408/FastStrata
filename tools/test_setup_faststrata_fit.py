@@ -26,7 +26,9 @@ class TestTheFitIsWhatWasMeasured(unittest.TestCase):
     def test_every_preset_runs_144k_on_the_6_gb_laptop(self):
         """Step 10 ran all four with --max-context 147456 and --kv-q8 there, a 139K prompt each; the estimate alone
         gave UD-Q3_K_M 128K."""
-        for family, model in setup.FASTSTRATA_PRESETS:
+        for (family, model), pr in setup.FASTSTRATA_PRESETS.items():
+            if not pr.get("on_6gb"):                   # Qwen4: nothing was measured, setup estimates (below)
+                continue
             with self.subTest(preset=model):
                 self.assertEqual(setup.faststrata_fit(family, model, 59.9, 6.0), (147456, "q8"))
 
@@ -67,6 +69,48 @@ class TestTheFitIsWhatWasMeasured(unittest.TestCase):
     def test_a_2_gb_card_fits_nothing(self):
         self.assertEqual(setup.faststrata_fit("qwen36", "UD-Q3_K_M", 64.0, 2.0), (0, ""))
         self.assertEqual(setup.faststrata_fit_text("qwen36", "UD-Q3_K_M", 64.0, 2.0), "too big for this card")
+
+
+class TestQwen4(unittest.TestCase):
+    """Qwen4-35B-A3B UD-Q4_K_XL: measured on the 6 GB laptop, setup's estimate elsewhere, the RAM of its two files, and
+    never the preset setup picks."""
+    KEY = ("qwen4", "UD-Q4_K_XL")
+
+    def test_its_ram_includes_the_ple_table(self):
+        d = setup.FAMILIES["qwen4"]["models"]["UD-Q4_K_XL"]
+        q36 = setup.FAMILIES["qwen36"]["models"]["UD-Q4_K_M"]
+        # the table is 11 GB the engine reads in RAM mode: on any card it adds to what the experts want
+        for vram in (6.0, 8.0, 12.0, 24.0):
+            plain = d["arena_gb"] - setup.poly_held_gb(d, vram) + setup.POLY_RAM_BESIDE_GB
+            self.assertAlmostEqual(setup.poly_ram_need(d, vram), plain + 11)
+        self.assertEqual(setup.poly_ram_need(q36, 6.0), q36["arena_gb"] - setup.poly_held_gb(q36, 6.0) + 10)
+
+    def test_a_32_gb_pc_is_refused_and_48_and_64_are_not(self):
+        self.assertEqual(setup.faststrata_fit(*self.KEY, 31.7, 6.0), (0, ""))
+        self.assertIn("too big for this PC's RAM", setup.faststrata_fit_text(*self.KEY, 31.7, 6.0))
+        for ram in (47.7, 59.9):
+            self.assertTrue(setup.faststrata_fit(*self.KEY, ram, 6.0)[0] >= 16384, ram)
+
+    def test_on_6_gb_the_context_was_measured_in_8_bits(self):
+        """FASTSTRATA QWEN4-ENGINE: 147,456 on the 6 GB laptop (a 146,912-token prompt, 33.5 and 34.7 tok/s)."""
+        ctx, cache, measured = setup.faststrata_fit_info(*self.KEY, 59.9, 6.0)
+        self.assertEqual((ctx, cache, measured), (147456, "q8", "a 6 GB card"))
+        self.assertIn("measured on a 6 GB card", setup.faststrata_fit_text(*self.KEY, 59.9, 6.0))
+
+    def test_a_larger_card_gets_setups_estimate_never_more_than_was_run(self):
+        """RAM limits Qwen4 on this engine, not VRAM, and nothing longer than 147,456 was run: every other card gets
+        147,456 less 10%, to a multiple of 8K, estimated."""
+        for vram in (8.0, 12.0, 24.0):
+            self.assertEqual(setup.faststrata_fit_info(*self.KEY, 63.9, vram), (131072, "q8", ""))
+        self.assertIn("estimated", setup.faststrata_fit_text(*self.KEY, 63.9, 12.0))
+        self.assertEqual(setup.faststrata_fit(*self.KEY, 63.9, 4.0), (0, ""))          # no card under 6 GB was run
+
+    def test_it_is_never_the_pick(self):
+        for ram, vram in ((59.9, 6.0), (47.7, 8.0), (63.9, 12.0), (127.0, 24.0), (127.0, 32.0)):
+            with self.subTest(ram=ram, vram=vram):
+                self.assertNotEqual(setup.faststrata_pick(ram, vram), self.KEY)
+        self.assertEqual(setup.faststrata_pick(63.9, 12.0, ["qwen4"]), self.KEY)   # named: its own preset
+        self.assertIsNone(setup.faststrata_pick(31.7, 6.0, ["qwen4"]))
 
 
 class TestTheDesktop(unittest.TestCase):
@@ -118,7 +162,12 @@ class TestTheRecommendation(unittest.TestCase):
         self.assertEqual(presets, set(setup.FASTSTRATA_PRESETS))
         for key, pr in setup.FASTSTRATA_PRESETS.items():
             with self.subTest(preset=key):
-                self.assertTrue(pr["name"] and pr["quality"] and pr["tok_s_37k"] > 0)
+                self.assertTrue(pr["name"] and pr["quality"])
+                if pr["tok_s_37k"] is None:            # a preset whose speed was not measured is never the pick
+                    self.assertIs(pr.get("pick"), False)
+                    self.assertEqual(setup.preset_speed(pr), "speed not measured")
+                else:
+                    self.assertTrue(pr["tok_s_37k"] > 0)
 
 
 class TestQuestionsSayWhatEnterGives(unittest.TestCase):

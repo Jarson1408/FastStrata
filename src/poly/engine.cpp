@@ -7,6 +7,7 @@
 #include "glm5next.hpp"
 #include "mmq.hpp"
 #include "qwen35.hpp"
+#include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -564,7 +565,7 @@ void Engine::mind_memory() {
         break;
     }
     if (limit == 0 || limit >= (1ULL << 50)) return;   // none, or one beyond any machine's RAM
-    const uint64_t file = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
+    const uint64_t file = gg_->bytes() + (dg_ ? dg_->bytes() : 0) - cold_bytes();
     if (file + (8ULL << 30) <= limit) return;   // the engine and the rest of the container take a few GiB
     std::fprintf(stderr, "strata-poly: the model's files are %.1f GiB and the container has %.1f GiB: the file "
                          "cache cannot hold them beside the engine, so answers will read experts from the disk, "
@@ -660,12 +661,14 @@ void Engine::vmm_free(Mapped& m) {
     m.base = 0;
 }
 
-void* Engine::kv_alloc(size_t bytes, int per) {
-    const size_t all = (size_t) ((opt_.max_context + per - 1) / per) * bytes;
+void* Engine::kv_alloc(size_t bytes, int per, int64_t rows) {
+    if (rows <= 0 || rows > opt_.max_context) rows = opt_.max_context;
+    const size_t all = (size_t) ((rows + per - 1) / per) * bytes;
     if (!vmm_) return dmalloc(all, "the attention cache");
     Kv k;
     k.bytes = bytes;
     k.per = per;
+    k.cap = rows < opt_.max_context ? rows : 0;
     vmm_reserve(k, all);
     kv_.push_back(std::move(k));
     return (void*) kv_.back().base;
@@ -678,7 +681,10 @@ void* Engine::kv_alloc(size_t bytes, int per) {
 void Engine::cover(int64_t end) {
     if (kv_.empty() || end <= kv_rows_) return;
     const int64_t rows = std::min<int64_t>(opt_.max_context, (end + kKvAhead + kKvGrow - 1) / kKvGrow * kKvGrow);
-    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
+    const auto size = [rows](const Kv& k) {
+        const int64_t r = k.cap ? std::min(rows, k.cap) : rows;
+        return (size_t) ((r + k.per - 1) / k.per) * k.bytes;
+    };
     size_t more = 0, held = arena_.mapped;
     for (const Kv& k : kv_) {
         more += std::min(up_to(size(k), grain_), k.reserved) - k.mapped;
@@ -992,6 +998,11 @@ void Engine::load_moe(int il, bool shared) {
     std::string err;
     if (!cpu_expert_types_ok((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, err))
         throw std::runtime_error(blk(il, "ffn_*_exps.weight: ") + err);
+    if (opt_.load_only && dense_)
+        for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"})
+            if (const TensorInfo* t = tensor(il, n))
+                log_bound(t->name, shape_of(*t),
+                          "host: mapped file; experts to the VRAM cache as they fit, the rest on the CPU");
     L.slot.assign((size_t) n_expert_, nullptr);
     ++n_moe_;
 }
@@ -1037,25 +1048,34 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const Shards file(o.model);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
-    if (o.kv_q8 && name != "qwen35moe")
-        throw std::runtime_error("--kv-q8 is for Qwen3.5 / 3.6 (qwen35moe); " + o.model + " is a '" + name + "' model");
-    if (o.kv_q4 && name != "qwen35moe")
-        throw std::runtime_error("--kv-q4 is for Qwen3.5 / 3.6 (qwen35moe); " + o.model + " is a '" + name + "' model");
-    if (o.kv_q4 && o.kv_q8) throw std::runtime_error("--kv-q4 and --kv-q8 are two formats of the cache: give one");
-    if (o.kv_q4 != 0 && o.kv_q4 != 4 && o.kv_q4 != 8) throw std::runtime_error("--kv-q4-keys takes q4 or q8");
-    if (o.attn_split && name != "qwen35moe")
-        throw std::runtime_error("--attn-split is for Qwen3.5 / 3.6 (qwen35moe); " + o.model + " is a '" + name +
-                                 "' model");
-    if (o.graph_experts && name != "qwen35moe")
-        throw std::runtime_error("--graph-experts is for Qwen3.5 / 3.6 (qwen35moe); " + o.model + " is a '" + name +
-                                 "' model");
+    // the options only some architectures take: the architecture's engine, not yet loaded, says which
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (name == "qwen35moe") return std::make_unique<Qwen35>();
+        if (name == "qwen4exp") return std::make_unique<Qwen4>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
+    if (o.kv_stream < 0) throw std::runtime_error("--kv-stream takes a number of positions");
+    if (o.kv_q8 || o.kv_q4 || o.attn_split || o.graph_experts || o.kv_stream) {
+        const Capabilities can = make()->capabilities();
+        const auto refuse = [&](const char* flag, const char* models) {
+            throw std::runtime_error(std::string(flag) + " is for " + models + "; " + o.model + " is a '" + name +
+                                     "' model");
+        };
+        constexpr const char* kv_models = "Qwen3.5 / 3.6 (qwen35moe) and Qwen4 (qwen4exp)";
+        constexpr const char* qwen35_models = "Qwen3.5 / 3.6 (qwen35moe)";
+        if (o.kv_q8 && !can.kv_q8) refuse("--kv-q8", kv_models);
+        if (o.kv_q4 && !can.kv_q4) refuse("--kv-q4", kv_models);
+        if (o.kv_q4 && o.kv_q8) throw std::runtime_error("--kv-q4 and --kv-q8 are two formats of the cache: give one");
+        if (o.kv_q4 != 0 && o.kv_q4 != 4 && o.kv_q4 != 8) throw std::runtime_error("--kv-q4-keys takes q4 or q8");
+        if (o.kv_stream && !can.kv_stream) refuse("--kv-stream", "Qwen4 (qwen4exp)");
+        if (o.attn_split && !can.attn_split) refuse("--attn-split", qwen35_models);
+        if (o.graph_experts && !can.graph_experts) refuse("--graph-experts", qwen35_models);
+    } else if (o.kv_q4 != 0 && o.kv_q4 != 4 && o.kv_q4 != 8) {
+        throw std::runtime_error("--kv-q4-keys takes q4 or q8");
+    }
     int cards = 1;
     if (!o.layer_split.empty()) ck(cudaGetDeviceCount(&cards), "cudaGetDeviceCount");
     std::vector<int> starts;
@@ -1135,6 +1155,7 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
         dense_at_ += pad(out) + kTail;
         if (!dense_) return d;
         if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+        if (opt_.load_only) log_bound(name, shape_of(*t), "VRAM dense, requantized to Q4_0, " + std::to_string(out) + " B");
         // a few thousand rows at a time, to floats and to Q4_0, on threads of their own: the engine's are not
         // started yet
         const size_t in_row = bytes / (size_t) n_out, rows = 4096;
@@ -1164,6 +1185,10 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     dense_at_ += pad(out) + kTail;
     if (!dense_) return d;
     if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+    if (opt_.load_only)
+        log_bound(name, shape_of(*t),
+                  std::string("VRAM dense, ") + (as_is ? "as the file has it" : type == kTypeF32 ? "converted to F32" : "converted to BF16") +
+                      ", " + std::to_string(out) + " B");
     if (as_is) {
         ck(cudaMemcpy(d.p, home(*t).data(*t), bytes, cudaMemcpyHostToDevice), "weight upload");
         return d;
@@ -1184,6 +1209,107 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     ggml_fp32_to_bf16_row(f.data(), h.data(), (int64_t) count);
     ck(cudaMemcpy(d.p, h.data(), out, cudaMemcpyHostToDevice), "weight upload");
     return d;
+}
+
+// Rows [row0, row0 + rows) of a matrix that is n_in wide, to VRAM as upload() loads a matrix of those rows.  The
+// rows of a quantized matrix lie one behind the other, each whole in the type's blocks, so a slice of them is a
+// slice of the file's bytes.
+Dev Engine::upload_part(const TensorInfo* t, const std::string& name, int64_t row0, int64_t rows, int64_t n_in,
+                        Want want) {
+    if (!t) throw std::runtime_error("the GGUF has no tensor " + name);
+    if (want == kGuessMat) throw std::logic_error("upload_part: " + name + ": a slice is not requantized");
+    const uint64_t total = t->elements() / std::max<uint64_t>(t->shape[0], 1);
+    if ((int64_t) t->shape[0] != n_in || row0 < 0 || rows <= 0 || (uint64_t) (row0 + rows) > total)
+        throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected at least " + std::to_string(row0 + rows) +
+                                 " rows of " + std::to_string(n_in));
+    const size_t all = home(*t).payload(*t);
+    if (all % (size_t) total != 0)
+        throw std::runtime_error(t->name + " " + shape_of(*t) + ": its bytes do not divide into whole rows");
+    const size_t row_bytes = all / (size_t) total, bytes = row_bytes * (size_t) rows, count = (size_t) rows * (size_t) n_in;
+    const uint8_t* src = (const uint8_t*) home(*t).data(*t) + row_bytes * (size_t) row0;
+    const bool as_is = t->type == kTypeF32 || (want != kF32 && t->type == kTypeBF16) ||
+                       (want == kAnyMat && kernels::native_mmvq_supported((int) t->type));
+    const uint32_t type = as_is ? t->type : want == kF32 ? kTypeF32 : kTypeBF16;
+    const size_t out = as_is ? bytes : count * (type == kTypeF32 ? sizeof(float) : sizeof(uint16_t));
+    if (type == kTypeBF16) bf16_max_ = std::max(bf16_max_, count);
+    const Dev d{dense_ ? dense_ + dense_at_ : nullptr, type, (int) n_in, (int) rows};
+    dense_at_ += pad(out) + kTail;
+    if (!dense_) return d;
+    if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+    if (opt_.load_only)
+        log_bound(name,
+                  "rows " + std::to_string(row0) + ".." + std::to_string(row0 + rows - 1) + " of " + shape_of(*t),
+                  std::string("VRAM dense, ") + (as_is ? "as the file has it" : type == kTypeF32 ? "converted to F32" : "converted to BF16") +
+                      ", " + std::to_string(out) + " B");
+    if (as_is) {
+        ck(cudaMemcpy(d.p, src, bytes, cudaMemcpyHostToDevice), "weight upload");
+        return d;
+    }
+    std::vector<float> f(count);
+    const ggml_type_traits* traits = ggml_get_type_traits((ggml_type) t->type);
+    if (t->type == kTypeF32) std::memcpy(f.data(), src, bytes);
+    else if (traits && traits->to_float) traits->to_float(src, f.data(), (int64_t) count);
+    else throw std::runtime_error(t->name + " is " + shape_of(*t) + ", a type this engine cannot read");
+    if (type == kTypeF32) {
+        ck(cudaMemcpy(d.p, f.data(), out, cudaMemcpyHostToDevice), "weight upload");
+        return d;
+    }
+    std::vector<ggml_bf16_t> h(count);
+    ggml_fp32_to_bf16_row(f.data(), h.data(), (int64_t) count);
+    ck(cudaMemcpy(d.p, h.data(), out, cudaMemcpyHostToDevice), "weight upload");
+    return d;
+}
+
+// Options::load_only: one line of load_report().  Only the second pass of load() has places to name.
+void Engine::log_bound(const std::string& name, const std::string& shape, const std::string& where) {
+    char line[512];
+    std::snprintf(line, sizeof line, "  %-40s %-28s %s", name.c_str(), shape.c_str(), where.c_str());
+    bound_.emplace_back(line);
+}
+
+std::string Engine::load_report() const {
+    std::string out = describe_geometry();
+    out += "tensors bound (" + std::to_string(bound_.size()) + "):\n";
+    for (const std::string& l : bound_) out += l + "\n";
+    size_t kv_mapped = 0, kv_reserved = 0;
+    for (const Kv& k : kv_) kv_mapped += k.mapped, kv_reserved += k.reserved;
+    size_t free_b = 0, total_b = 0;
+    {
+        OnCard here(device_, split_);
+        cudaMemGetInfo(&free_b, &total_b);
+    }
+    const double mib = 1.0 / (1 << 20);
+    char buf[256];
+    out += "memory:\n";
+    std::snprintf(buf, sizeof buf, "  VRAM dense weights arena      %9.1f MiB\n", (double) dense_bytes_ * mib);
+    out += buf;
+    std::snprintf(buf, sizeof buf, "  VRAM expert cache             %9.1f MiB  (%d of %d routed experts)\n",
+                  (double) exp_at_ * mib, cached_experts(), total_experts());
+    out += buf;
+    std::snprintf(buf, sizeof buf, "  VRAM scratch                  %9.1f MiB  (prompt batch %d rows)\n",
+                  (double) scratch_at_ * sizeof(float) * mib, rows_);
+    out += buf;
+    std::snprintf(buf, sizeof buf, "  VRAM attention caches mapped  %9.1f MiB  (addresses for %.1f MiB, context %d)\n",
+                  (double) kv_mapped * mib, (double) kv_reserved * mib, opt_.max_context);
+    out += buf;
+    std::snprintf(buf, sizeof buf, "  VRAM in use on the card       %9.1f MiB of %.1f MiB (%.1f MiB free); %.1f MiB of it "
+                                   "was in use before this load began (other programs)\n",
+                  (double) (total_b - free_b) * mib, (double) total_b * mib, (double) free_b * mib,
+                  (double) vram_used_start_ * mib);
+    out += buf;
+    std::snprintf(buf, sizeof buf, "  VRAM this load took           %9.1f MiB (the card's change, with the CUDA context "
+                                   "and every buffer)\n",
+                  ((double) (total_b - free_b) - (double) vram_used_start_) * mib);
+    out += buf;
+    std::snprintf(buf, sizeof buf, "  host RAM available now        %9.1f MiB (the cache's reserve is %d MiB)\n",
+                  (double) ram_available() * mib, reserve_mib_);
+    out += buf;
+    std::snprintf(buf, sizeof buf, "  host: model files %.2f GiB mapped, of which %.2f GiB are read on demand and "
+                                   "left out of the RAM the experts must fit in (RAM tight: %s)\n",
+                  (double) (gg_->bytes() + (dg_ ? dg_->bytes() : 0)) / (1 << 30), (double) cold_bytes() / (1 << 30),
+                  ram_tight_ ? "yes" : "no");
+    out += buf;
+    return out;
 }
 
 int64_t Engine::vram_free_mib() const {
@@ -1208,7 +1334,8 @@ void Engine::fill_expert_cache() {
     if (trace_) trace_->held = -1;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    const size_t ram = ram_available(), files = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
+    // the files, but for what the engine reads rows of on demand and never as a whole (cold_bytes())
+    const size_t ram = ram_available(), files = gg_->bytes() + (dg_ ? dg_->bytes() : 0) - cold_bytes();
     ram_tight_ = ram > 0 && files + (4ULL << 30) > ram;
     // 256 MiB at least, whatever was asked: the launches recorded later take theirs out of the reserve (mind_vram())
     reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256)
@@ -1707,6 +1834,11 @@ void Engine::load(const Options& o) {
     if (opt_.elastic_batch < 1 || opt_.elastic_batch > 4096)
         throw std::runtime_error("--elastic-batch is 1 to 4096 tokens");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
+    if (opt_.load_only) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        vram_used_start_ = total_b - free_b;
+    }
     gg_ = std::make_unique<Shards>(opt_.model);
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
     load_geometry();
@@ -1749,6 +1881,9 @@ void Engine::load(const Options& o) {
     tok_row_ = gg_->payload(*te) / (size_t) n_vocab_;
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
+    if (opt_.load_only)
+        log_bound(te->name, shape_of(*te),
+                  "host: mapped file, a row gathered per token (" + std::to_string(tok_row_) + " B a row)");
 
     // twice: the first pass adds up the arena, the second fills it
     for (int pass = 0; pass < 2; ++pass) {
@@ -1759,13 +1894,7 @@ void Engine::load(const Options& o) {
         begin_pass();
         for (int il = 0; il < n_all; ++il)
             if (runs(il)) load_layer(il);
-        if (hi_ == n_layer_) {
-            out_norm_ = upload(gg_->find("output_norm.weight"), "output_norm.weight", n_embd_, 1, kF32);
-            // a file without an output matrix ties the output to the token table
-            const TensorInfo* head = gg_->find("output.weight");
-            output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
-                             kAnyMat);
-        }
+        if (hi_ == n_layer_) load_output();
         if (draft_) load_drafter();
         if (pass == 0) {
             dense_bytes_ = dense_at_;
@@ -1840,6 +1969,13 @@ void Engine::load(const Options& o) {
     // nothing is read from the files when every expert is in VRAM
     if (!all_cached())
         mapper_ = std::thread([this, spans = std::move(spans)] { map_pages(spans, map_quit_); });
+}
+
+void Engine::load_output() {
+    out_norm_ = upload(gg_->find("output_norm.weight"), "output_norm.weight", n_embd_, 1, kF32);
+    // a file without an output matrix ties the output to the token table
+    const TensorInfo* head = gg_->find("output.weight");
+    output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_, kAnyMat);
 }
 
 void Engine::load_drafter() {

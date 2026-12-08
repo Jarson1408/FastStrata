@@ -60,6 +60,7 @@ class Machine:
         self.prev = None                               # the earlier install's config previous_config() finds
         self.settings = Path(self.tmp.name) / "gateway-settings.json"
         self.broken = ()                               # file names whose download fails
+        self.qwen4 = None                              # (the cards, --qwen4-engine-src) Qwen4's engine was built for
 
     def close(self):
         self.tmp.cleanup()
@@ -92,6 +93,14 @@ class Machine:
             eng = self.t / setup.ENGINE_POLY_DIR
             eng.mkdir(exist_ok=True)
             (eng / setup.POLY_EXE).write_bytes(ENGINE)
+            (eng / "BUILD.json").write_text(json.dumps({"source": "local", "cuda_dirs": ["/cuda/bin"]}))
+            return eng
+
+        def fake_qwen4(gpu, yes, src=None, toolkit=13, root=None):    # FASTSTRATA QWEN4-ENGINE: upstream's engine
+            self.qwen4 = (gpu.get("archs"), src)
+            eng = self.t / setup.QWEN4_ENGINE_DIR
+            eng.mkdir(exist_ok=True)
+            (eng / setup.POLY_EXE).write_bytes(b"usage: upstream\n  --kv fmt\n  --kv-resident N\n")
             (eng / "BUILD.json").write_text(json.dumps({"source": "local", "cuda_dirs": ["/cuda/bin"]}))
             return eng
 
@@ -135,6 +144,7 @@ class Machine:
             mock.patch.object(setup, "get_prebuilt", mock.Mock(side_effect=AssertionError("the Qwen engine"))),
             mock.patch.object(setup, "get_poly_prebuilt", lambda gpu: False),
             mock.patch.object(setup, "build_engine_poly", fake_build),
+            mock.patch.object(setup, "build_qwen4_engine", fake_qwen4),
             mock.patch.object(setup, "download", fake_download),
             mock.patch.object(setup, "whole_shard", lambda s: False),
             mock.patch.object(setup, "check_shards", lambda shards: None),
@@ -281,7 +291,7 @@ class ChoosingSeveral(Case):
         # Enter for the rest
         code, out = self.m.run(answers=_Seq(iter(["n", "2", "1,7", "x", "2 4"])))
         self.assertEqual(code, 0, out)
-        self.assertEqual(out.count("please answer with numbers from 1 to 4"), 2)
+        self.assertEqual(out.count("please answer with numbers from 1 to 5"), 2)     # Qwen4 is the fifth
         self.assertTrue(self.m.config(Q3) and self.m.config(COMPACT))
 
     def test_the_recommended_one_is_started_first_by_the_gateway(self):
@@ -354,6 +364,75 @@ class TheAnswerLength(Case):
         self.assertEqual(code, 0, out)
         self.assertIn("--max-output 32768: a quarter of the 64K context at most, so 16384", out)
         self.assertEqual(self.m.config(Q4)["max_output"], 16384)
+
+
+class Qwen4(Case):
+    """Qwen4-35B-A3B UD-Q4_K_XL in the installer (WP13): the fifth line of the menu, never the safe choice, two shards
+    downloaded and checked, the PLE table's RAM, NVIDIA cards only; its speed and its 6 GB context were not measured."""
+    Q4X = "strata-qwen4-ud-q4_k_xl.json"
+
+    def test_the_menu_lists_it_last_and_the_safe_choice_stays_qwen36(self):
+        code, out = self.m.run(answers={"Which way": "2", "Which ones": "5", "Which context": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("The safe choice for this PC", out)
+        self.assertIn("Qwen3.6-35B-A3B Q4 (UD-Q4_K_M) with a 144K context", out)
+        self.assertIn("5) Qwen4-35B-A3B Q4 (UD-Q4_K_XL), download 36 GB", out)
+        self.assertIn("up to 144K context with an 8-bit cache (measured on a 6 GB card); 36.4 tok/s; "
+                      "not measured against another file", out)
+        lines = out.splitlines()
+        first = [l for l in lines if l.startswith("     fits this PC") and "66.9 tok/s" in l][-1]     # the menu's
+        last = next(l for l in lines if "36.4 tok/s" in l)
+        self.assertTrue(first.endswith("(safe)"))                      # Qwen3.6 Q4's line, and not Qwen4's
+        self.assertFalse(last.endswith("(safe)"))
+        self.assertEqual([p.name for p in self.m.t.glob("strata-*.json")], [self.Q4X])
+
+    def test_it_is_installed_by_name_with_its_two_files_and_no_images_question(self):
+        code, out = self.m.run(["--model", "UD-Q4_K_XL", "--gateway", "on"])
+        self.assertEqual(code, 0, out)
+        cfg = self.m.config(self.Q4X)
+        folder = self.m.t / "models" / "qwen4-UD-Q4_K_XL"
+        self.assertEqual(sorted(p.name for p in folder.glob("*.gguf")),
+                         ["Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"])
+        self.assertEqual(arg(cfg, "--model"), str(folder / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
+        self.assertEqual(cfg["model_name"], "qwen4-35b-a3b-ud-q4_k_xl")
+        self.assertEqual(arg(cfg, "--max-context"), "147456")            # measured on the 6 GB laptop
+        self.assertEqual(Path(cfg["exe"]).parent, self.m.t / setup.QWEN4_ENGINE_DIR)      # upstream's engine, not ours
+        for flag in ("--kv", "--kv-resident", "--prompt-batch", "--threads"):             # its options (QWEN4-ENGINE)
+            self.assertIn(flag, cfg["args"], flag)
+        for flag in ("--kv-q8", "--kv-q4", "--suffix-drafts", "--cpu-multi", "--attn-split", "--graph-experts",
+                     "--elastic-prefill", "--lend-staging", "--stage-next", "--prompt-cache-message",
+                     "--conversation-disk", "--tail-skip", "--draft-model", "--mtp", "--no-draft"):
+            self.assertNotIn(flag, cfg["args"], flag)
+        self.assertEqual(self.m.built, [])                                 # strata-poly of this tree: not built for it
+        self.assertNotIn("vision", cfg)
+        self.assertNotIn("Do you want images", self.m.questions)
+        g = self.m.gateway_settings()
+        self.assertEqual([(m["id"], m["family"], m["target"]) for m in g["models"]],
+                         [("qwen4-35b-a3b", "qwen4", self.Q4X)])
+        self.assertIn("measured on its own engine", out)
+        self.assertNotIn("(as on the 6 GB test laptop)", out)            # that was measured with Qwen3.6
+
+    def test_a_32_gb_pc_is_stopped_unless_the_model_is_named_with_yes(self):
+        self.m.machine = dict(LAPTOP, ram=31.7)
+        code, out = self.m.run(["--family", "qwen4", "--yes"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("too big for this PC's RAM (wants about 42 GB)", out)
+        self.assertIsNone(self.m.config(self.Q4X))
+        code, out = self.m.run(["--family", "qwen4", "--model", "UD-Q4_K_XL", "--yes"])     # the user's own risk
+        self.assertEqual(code, 0, out)
+        self.assertIn("going on with UD-Q4_K_XL, as you chose", out)
+        self.assertNotIn("--suffix-drafts", self.m.config(self.Q4X)["args"])
+        self.assertIn("--kv", self.m.config(self.Q4X)["args"])        # 16K (the user's own risk): the whole cache on the card
+
+    def test_an_amd_card_is_refused(self):
+        gpu = {"name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100", "count": 1}
+        shared = {"n": 1, "families": set()}
+        with mock.patch.object(setup, "WIN", False), contextlib.redirect_stdout(io.StringIO()) as out,                 self.assertRaises(SystemExit) as stop:
+            setup.poly_choices(None, {"family": "qwen4", "model": "UD-Q4_K_XL"}, gpu, True, 13, [], 62.5, [], None,
+                               shared)
+        self.assertNotEqual(stop.exception.code, 0)
+        self.assertIn("runs on NVIDIA cards only for now", out.getvalue())
+        self.assertNotIn("qwen4", setup.menu_families(True))
 
 
 class AModelThatFails(Case):

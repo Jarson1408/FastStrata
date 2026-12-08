@@ -1,7 +1,7 @@
 <h1 align="center">FastStrata</h1>
 
 <p align="center"><b>A 35B mixture-of-experts coding model for OpenCode on a gaming PC with a small graphics card</b><br>
-Qwen3.6-35B-A3B and Ornith 1.5 · its own gateway for OpenCode · Windows and Linux · NVIDIA · MIT</p>
+Qwen3.6-35B-A3B, Ornith 1.5 and Qwen4-35B-A3B (experimental) · its own gateway for OpenCode · Windows and Linux · NVIDIA · MIT</p>
 
 <p align="center">
 <a href="https://github.com/Jarson1408/FastStrata/actions/workflows/setup-tests.yml"><img src="https://github.com/Jarson1408/FastStrata/actions/workflows/setup-tests.yml/badge.svg" alt="setup tests"></a>
@@ -191,6 +191,57 @@ answers, the engine FastStrata started from against FastStrata, each the mean of
 
 What each change gave, every preset in full, prompt reading times and what the smaller files cost the answers:
 [docs/RESULTS.md](docs/RESULTS.md).
+
+### Qwen4-35B-A3B (experimental)
+
+Qwen4-35B-A3B runs on its own engine: upstream PolyStrata's, which has Qwen4's MTP block (it guesses the next tokens),
+with FastStrata's patch for long contexts. Setup downloads that engine's source at a pinned commit, checks its SHA-256,
+applies the patch and compiles it (Visual Studio 2022's compiler and the CUDA toolkit, which setup offers to install).
+Setup's menu offers Qwen4 and never picks it by itself. It needs one NVIDIA card of 6 GB or more, a 36 GB download
+(two files) and about 40 GB of RAM.
+
+Writing on the test laptop with the 147K context setup gives the 6 GB card, 2026-12-05, upstream's engine of then
+(poly.10), greedy answers, 256 tokens, two runs each:
+
+| After | Writing | Prompt read in |
+| --- | ---: | ---: |
+| 2K | 43.0, 42.7 tok/s | 4.9 s |
+| 37K | 37.8, 37.9 tok/s | 52 s |
+| 65K | 36.7, 37.7 tok/s | 93 s |
+| 147K | 32.6, 33.2 tok/s | 358 s |
+
+- **Upstream's poly.12, 26% faster here.** Since 2026-12-07 setup builds upstream's engine of 2026-12-06, which fixes
+  a slowdown of writing on Windows and keeps more experts on the card. With the 524K config, sampled as the Gateway
+  samples with thinking on, it wrote 37.6 tok/s on average where the poly.10 engine wrote 29.7: 35.2 where 26.1 after a
+  short question, 40.4 where 34.2 after 3,864 tokens of code, 37.1 where 28.9 after a 37K document, which it read in
+  43 s where 55. With every expert on the CPU it wrote the poly.10 engine's 128 tokens after the 37K document.
+  Setup's 147K config was not measured again.
+- **Long contexts.** Past 65,536 positions only the newest 64K stay on the card; the rest of the attention cache sits
+  in RAM and the card fetches the parts it reads. Without FastStrata's patch upstream's engine read 147K in 801 s and
+  wrote 24 to 29 tok/s after it.
+- **Up to 524K by hand.** With `--max-context 524288` in the run config (setup writes 147,456) the same laptop held
+  half a million tokens, the card's memory within its budget and 4.7 GB of RAM left free: writing 31.0 and 38.1 tok/s
+  after 2K, 35.0 and 35.3 after 37K, 35.8 and 36.0 after 65K, 31.4 and 31.7 after 147K, 27.7 after 262K (read in
+  806 s) and 24.2 after 524K (read in 2,114 s, 35 minutes). Up to 147K that is 3 to 8% slower than with 147,456 (2K
+  up to 28%): the longer context's cache leaves fewer experts on the card. Through the FastStrata Gateway with
+  thinking on: 35.3 tok/s after a 37K document (first token after 52 s), 32.2 on the next turn (first token after
+  2.2 s).
+- **Through an engine restart.** The Gateway ends the engine at every model swap and when it closes, and a long
+  conversation was then read again from its first token. Setup now gives Qwen4's engine `--conversation-disk` as it
+  gives Qwen3.6's, so the conversations it has read come back from disk: on the test laptop with the 524K config,
+  the next turn (3,000 tokens) of a 40K conversation after a restart started after 14.5 s where 62.6, of a 70K one
+  after 13.8 s where 124.9 (8.5 s at 40K without a restart). Through the Gateway a 37K conversation's next turn began
+  after 24.1 s after a swap to Qwen3.6 and back (the swap included) and after 5.1 s after the Gateway's restart, where
+  its first read took 55.5 s. A 40K conversation takes 1.0 GiB on disk, setup's whole 147K context 2.8 GiB.
+- **Exact.** On three long prompts the most likely token differed from llama.cpp's on the same file at 2.8% of the
+  steps, as with upstream's engine holding the whole cache on the card (2.9%). Upstream's faster `--basinkv` differed
+  at 8.6%.
+- **Slower than Qwen3.6 here:** Qwen3.6 writes 72, 67 and 49 tok/s after 2K, 37K and 139K. Which one codes better was
+  not measured.
+- Not measured: other cards, Linux, the engine's download from GitHub itself (its files' hash is checked against
+  `git archive` of the pinned commit), a task benchmark. Not on AMD cards: setup refuses Qwen4 there.
+
+How it was measured: [step 21](docs/OPTIMIZATION_LOG.md).
 
 ## Use it
 
