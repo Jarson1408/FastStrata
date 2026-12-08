@@ -2740,6 +2740,23 @@ which downloads nothing, and the tests used a fake archive. The new hash is setu
 461eeedf3, and `tools/test_setup_qwen4_engine.py` now unpacks that archive through `unpack_qwen4_engine()` with the
 pinned hash (skipped where the checkout has not fetched the commit). GitHub's own download was not tried.
 
+**v0.7.0's ready-made engine** (2026-12-08): v0.6.0's zip (`strata-poly-windows-x64-b2b4ecb4224540ea.zip`) against
+v0.7.0's (`strata-poly-windows-x64-e8874d8a6d32dcf6.zip`, five archs, built from the release tree f46f08f; its source
+changes are the Qwen4 code of steps 20 and 21, which Qwen3.6 does not run), in turns on the same laptop
+(`test_scripts/release_v070_check.sh`). The default path with the cache fixed (the 2K prompt, 96 tokens, `--threads 8
+--tail-skip 0 --expert-swaps 0 --vram-reserve-mib 1024`): md5 aa10828907832722c2e4bb66920c8661 in all four runs. It
+is not October's 120ea304...: the pack's expert profile, which the daily install updates, was last written on
+2026-12-07, so another set of experts is on the card at the start; the two zips agree with each other. With the daily
+flags (no disk):
+
+| | v0.6.0 zip | v0.7.0 zip |
+| --- | --- | --- |
+| 1,976 tokens, 300 written: read; tok/s; ms a window | 3.6, 3.6 s; 69.0, 72.2; 31.2, 30.7 | 3.6, 3.5 s; 71.7, 72.9; 29.6, 30.8 |
+| 37,433 tokens, 250 written: read; tok/s; ms a window | 33.8, 33.7 s; 62.1, 60.7; 33.7, 36.0 | 33.6, 33.7 s; 59.5, 57.2; 35.2, 33.5 |
+
+The same as v0.6.0's, within the runs' spread (the window times overlap; tokens/s moves with the guesses, 119 to 135
+right after 37K).
+
 ## Where it stands
 
 | | Before (16 threads, 2026-10-18) | Now (v0.5.0, step 16, unless marked) |

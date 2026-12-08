@@ -51,7 +51,7 @@ KEEP = "|".join((
     r"VecSzn/PolyStrata\">PolyStrata",                        # an HTML link to it
     r"VecSzn/PolyStrata",                                     # its repository, in an address or by name
     r"[Tt]he\s+PolyStrata\s+project|[Uu]pstream\s+PolyStrata",
-    r"PolyStrata-[A-Za-z0-9]",                                # a folder: PolyStrata-data, PolyStrata-main, PolyStrata-q8
+    r"PolyStrata-[A-Za-z0-9{]",                               # a folder: PolyStrata-data, PolyStrata-q8, PolyStrata-{commit}
     r"PolyStrata(?:\*|\.\.\.)",                               # the data folders' names: PolyStrata*, PolyStrata...
     r"named\s+`?PolyStrata",                                  # the same rule in words
     r"starts\s+with\s+`PolyStrata`",
